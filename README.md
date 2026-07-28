@@ -270,6 +270,13 @@ Models load lazily — the first time you use a mode, its weights download. Only
 the modes you actually use cost disk. `POST /api/model/unload` frees them again
 if you're tight on memory.
 
+Hugging Face connections stall on multi-GB files often enough to be irritating.
+`fetch-models.sh` retries with resume until it's done, and is safe to re-run:
+
+```bash
+./fetch-models.sh Qwen/Qwen3-TTS-12Hz-1.7B-Base Qwen/Qwen3-TTS-12Hz-1.7B-CustomVoice
+```
+
 All support English, Chinese, Japanese, Korean, German, French, Russian,
 Portuguese, Spanish, and Italian, including cross-lingual cloning — you can
 clone from an English reference and render in another language.
