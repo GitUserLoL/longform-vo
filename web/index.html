@@ -218,6 +218,7 @@
     <div class="capture-tabs">
       <button class="tab active" data-cmode="record" type="button">Record</button>
       <button class="tab" data-cmode="upload" type="button">Upload</button>
+      <button class="tab" data-cmode="long" type="button">Long recording</button>
     </div>
     <div class="capture-body" data-body="record">
       <p class="hint read-lead">Read this aloud, in the delivery you want to clone:</p>
@@ -232,6 +233,39 @@
     <div class="capture-body hidden" data-body="upload">
       <p class="hint">WAV, MP3, M4A or FLAC. 10–20 seconds of clean, single-speaker audio.</p>
       <input type="file" class="voice-file" accept="audio/*" />
+    </div>
+
+    <div class="capture-body hidden" data-body="long">
+      <p class="hint">
+        Got minutes of yourself talking and a plain transcript? Drop both in and
+        this finds a good 10&ndash;20 second window plus the sentences inside it &mdash; no
+        timestamps needed.
+      </p>
+      <label class="field">
+        <span>Full recording</span>
+        <input type="file" class="long-file" accept="audio/*" />
+      </label>
+      <label class="field">
+        <span>Full transcript <em>&mdash; plain text, no timestamps</em></span>
+        <textarea class="long-transcript" rows="4" placeholder="Paste the whole transcript&hellip;"></textarea>
+      </label>
+      <button class="ghost wide analyze-btn" type="button">Find a reference clip</button>
+      <p class="msg long-msg"></p>
+
+      <div class="slice-result hidden">
+        <div class="slice-stats"></div>
+        <label class="field inline">
+          <span>Sentences <em class="slice-range"></em></span>
+          <span class="range-controls">
+            <input type="number" class="slice-first" min="1" step="1" />
+            <span class="dash">&ndash;</span>
+            <input type="number" class="slice-last" min="1" step="1" />
+          </span>
+        </label>
+        <audio class="slice-audio" controls></audio>
+        <p class="hint slice-warn"></p>
+        <blockquote class="slice-transcript"></blockquote>
+      </div>
     </div>
     <div class="capture-body" data-always>
       <label class="field">

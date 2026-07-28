@@ -18,13 +18,14 @@ from pathlib import Path
 import numpy as np
 import soundfile as sf
 from fastapi import FastAPI, File, Form, HTTPException, UploadFile
-from fastapi.responses import FileResponse, HTMLResponse, JSONResponse
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
 from voice_cloner import audio as audio_utils
 from voice_cloner import profiles as profile_store
 from voice_cloner.chunker import DEFAULT_STYLE, chunk_script, estimate_duration, styles_used
+from voice_cloner.reference import IDEAL_SECONDS, ReferenceRecording
 from voice_cloner.engine import (
     DEFAULT_MODEL,
     INSTRUCT_PRESETS,
@@ -309,6 +310,109 @@ def delete_voice(voice_id: str) -> dict:
         raise HTTPException(404, "Voice not found.")
     engine.invalidate_voice(voice_id)
     return {"deleted": voice_id}
+
+
+# ---------------------------------------------------------- long-recording cut
+
+# Uploaded long takes, held between analyse/adjust calls so a 90-second file is
+# decoded once instead of on every slider nudge. Bounded, and cleared on commit.
+REFERENCE_SESSIONS: dict[str, ReferenceRecording] = {}
+MAX_REFERENCE_SESSIONS = 8
+
+
+def _slice_dict(chosen) -> dict:
+    return {
+        "first_sentence": chosen.first_sentence,
+        "last_sentence": chosen.last_sentence,
+        "start": round(chosen.start, 2),
+        "end": round(chosen.end, 2),
+        "duration": round(chosen.duration, 2),
+        "transcript": chosen.transcript,
+        "level_db": round(chosen.level_db, 1),
+        "warning": chosen.warning,
+    }
+
+
+@app.post("/api/reference/analyze")
+async def analyze_reference(
+    transcript: str = Form(...),
+    seconds: float = Form(IDEAL_SECONDS),
+    audio: UploadFile = File(...),
+) -> dict:
+    """Decode a long recording and propose a reference window inside it."""
+    if not transcript.strip():
+        raise HTTPException(400, "The transcript is required.")
+
+    raw = await audio.read()
+    if not raw:
+        raise HTTPException(400, "Empty audio upload.")
+    try:
+        import librosa
+
+        wav, sample_rate = librosa.load(io.BytesIO(raw), sr=None, mono=True)
+    except Exception as exc:  # noqa: BLE001
+        raise HTTPException(400, f"Could not decode audio: {exc}") from exc
+
+    recording = ReferenceRecording(wav, sample_rate, transcript)
+    if not recording.sentences:
+        raise HTTPException(400, "No sentences found in the transcript.")
+
+    # Drop the oldest sessions rather than growing without bound.
+    while len(REFERENCE_SESSIONS) >= MAX_REFERENCE_SESSIONS:
+        REFERENCE_SESSIONS.pop(next(iter(REFERENCE_SESSIONS)))
+
+    session_id = uuid.uuid4().hex[:12]
+    REFERENCE_SESSIONS[session_id] = recording
+    chosen = recording.propose(seconds=seconds)
+
+    return {
+        "id": session_id,
+        "total_seconds": round(recording.total_seconds, 1),
+        "speech_start": round(recording.speech_start, 1),
+        "speech_end": round(recording.speech_end, 1),
+        "pause_count": len(recording.pauses),
+        "sentences": recording.sentences,
+        "proposal": _slice_dict(chosen),
+    }
+
+
+class SliceRequest(BaseModel):
+    id: str
+    first_sentence: int
+    last_sentence: int
+
+
+@app.post("/api/reference/slice")
+def slice_reference(body: SliceRequest) -> dict:
+    recording = REFERENCE_SESSIONS.get(body.id)
+    if not recording:
+        raise HTTPException(404, "That upload has expired — re-upload the recording.")
+    chosen = recording.slice_sentences(body.first_sentence, body.last_sentence)
+    return _slice_dict(chosen) | {
+        "audio_url": f"/api/reference/{body.id}/clip"
+                     f"?first={chosen.first_sentence}&last={chosen.last_sentence}"
+    }
+
+
+@app.get("/api/reference/{session_id}/clip")
+def reference_clip(session_id: str, first: int, last: int) -> Response:
+    """The sliced audio itself, for previewing and for saving as a voice."""
+    recording = REFERENCE_SESSIONS.get(session_id)
+    if not recording:
+        raise HTTPException(404, "That upload has expired — re-upload the recording.")
+    chosen = recording.slice_sentences(first, last)
+    audio = recording.render_slice(chosen.start, chosen.end)
+    return Response(
+        content=audio_utils.encode_wav(audio, recording.sr),
+        media_type="audio/wav",
+        headers={"Content-Disposition": 'inline; filename="reference.wav"'},
+    )
+
+
+@app.delete("/api/reference/{session_id}")
+def drop_reference(session_id: str) -> dict:
+    REFERENCE_SESSIONS.pop(session_id, None)
+    return {"dropped": session_id}
 
 
 # --------------------------------------------------------------------- render

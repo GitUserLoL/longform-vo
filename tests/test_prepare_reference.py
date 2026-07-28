@@ -3,7 +3,7 @@
 import numpy as np
 import pytest
 
-from prepare_reference import find_pauses, snap, speech_bounds
+from voice_cloner.reference import ReferenceRecording, find_pauses, snap, speech_bounds
 
 SR = 24000
 
@@ -62,3 +62,78 @@ def test_speech_bounds_handles_gapless_audio():
     start, end = speech_bounds(_speech(4), SR)
     assert start == pytest.approx(0.0, abs=0.1)
     assert end == pytest.approx(4.0, abs=0.1)
+
+
+# ------------------------------------------- sentence <-> time alignment
+
+TRANSCRIPT = (
+    "First sentence here. Second sentence follows it. "
+    "Third one is quite a bit longer than the others are. Fourth ends it."
+)
+
+
+def _recording(seconds=20.0):
+    """Speech with pauses roughly where the sentence boundaries fall."""
+    parts = [_speech(4.5), _silence(0.4), _speech(4.5), _silence(0.4),
+             _speech(6.0), _silence(0.4), _speech(3.8)]
+    return ReferenceRecording(np.concatenate(parts), SR, TRANSCRIPT)
+
+
+def test_splits_transcript_into_sentences():
+    assert len(_recording().sentences) == 4
+
+
+def test_proposal_stays_within_the_target_length():
+    chosen = _recording().propose(seconds=10.0)
+    assert chosen.duration <= 14.0
+    assert chosen.transcript
+
+
+def test_slice_returns_only_the_requested_sentences():
+    chosen = _recording().slice_sentences(2, 3)
+    assert chosen.transcript.startswith("Second sentence")
+    assert chosen.transcript.endswith("others are.")
+    assert "First sentence" not in chosen.transcript
+    assert "Fourth" not in chosen.transcript
+
+
+def test_slice_times_advance_with_sentence_position():
+    rec = _recording()
+    early, late = rec.slice_sentences(1, 1), rec.slice_sentences(4, 4)
+    assert early.start < late.start
+
+
+def test_out_of_range_sentences_are_clamped():
+    chosen = _recording().slice_sentences(0, 99)
+    assert chosen.first_sentence == 1
+    assert chosen.last_sentence == 4
+
+
+def test_reversed_range_does_not_produce_an_empty_clip():
+    chosen = _recording().slice_sentences(3, 1)
+    assert chosen.duration > 0
+    assert chosen.transcript
+
+
+def test_warns_when_the_clip_is_too_short():
+    assert "10-20s" in _recording().slice_sentences(4, 4).warning
+
+
+def test_warns_when_the_clip_is_too_long():
+    parts = [_speech(20), _silence(0.4), _speech(20)]
+    rec = ReferenceRecording(np.concatenate(parts), SR, TRANSCRIPT)
+    assert "every chunk" in rec.slice_sentences(1, 4).warning
+
+
+def test_empty_transcript_does_not_crash():
+    rec = ReferenceRecording(_speech(5), SR, "")
+    assert rec.sentences == []
+    assert rec.slice_sentences(1, 1).transcript == ""
+
+
+def test_rendered_slice_is_normalized_and_non_empty():
+    rec = _recording()
+    chosen = rec.slice_sentences(1, 2)
+    audio = rec.render_slice(chosen.start, chosen.end)
+    assert audio.size > 0
+    assert np.max(np.abs(audio)) <= 1.0

@@ -62,10 +62,10 @@ function createCapture(host) {
     ui.text.value = passage;
   };
 
-  ui.payload = () => ({
-    blob: ui.mode === "record" ? ui.blob : ui.file,
-    text: ui.text.value.trim(),
-  });
+  ui.payload = () => {
+    if (ui.mode === "long") return { blob: ui.sliceBlob, text: ui.sliceText };
+    return { blob: ui.mode === "record" ? ui.blob : ui.file, text: ui.text.value.trim() };
+  };
 
   ui.reset = () => {
     ui.blob = null;
@@ -81,10 +81,14 @@ function createCapture(host) {
     tab.addEventListener("click", () => {
       root.querySelectorAll(".tab").forEach((t) => t.classList.toggle("active", t === tab));
       ui.mode = tab.dataset.cmode;
-      root.querySelector('[data-body="record"]').classList.toggle("hidden", ui.mode !== "record");
-      root.querySelector('[data-body="upload"]').classList.toggle("hidden", ui.mode !== "upload");
-      if (ui.mode === "upload") ui.text.value = "";
-      else ui.pickPrompt();
+      for (const name of ["record", "upload", "long"]) {
+        root.querySelector(`[data-body="${name}"]`).classList.toggle("hidden", ui.mode !== name);
+      }
+      // The shared transcript box is only meaningful for record/upload; the
+      // long-recording flow derives its transcript from the chosen slice.
+      root.querySelector("[data-always]").classList.toggle("hidden", ui.mode === "long");
+      if (ui.mode === "record") ui.pickPrompt();
+      else if (ui.mode === "upload") ui.text.value = "";
     })
   );
 
@@ -129,6 +133,83 @@ function createCapture(host) {
       ui.timer.textContent = `${((Date.now() - ui.startedAt) / 1000).toFixed(1)}s`;
     }, 100);
   });
+
+  /* ---------------------------------------------- long-recording flow */
+  ui.session = null;
+  ui.sliceBlob = null;
+  ui.sliceText = "";
+
+  const longFile = root.querySelector(".long-file");
+  const longText = root.querySelector(".long-transcript");
+  const longMsg = root.querySelector(".long-msg");
+  const result = root.querySelector(".slice-result");
+  const firstIn = root.querySelector(".slice-first");
+  const lastIn = root.querySelector(".slice-last");
+
+  const setLongMsg = (text, kind = "") => {
+    longMsg.textContent = text;
+    longMsg.className = `msg long-msg ${kind}`;
+  };
+
+  async function applySlice(slice) {
+    root.querySelector(".slice-transcript").textContent = slice.transcript;
+    root.querySelector(".slice-warn").textContent = slice.warning || "";
+    root.querySelector(".slice-range").textContent =
+      `— ${slice.duration}s, ${slice.start}s to ${slice.end}s`;
+    firstIn.value = slice.first_sentence;
+    lastIn.value = slice.last_sentence;
+
+    // Hold the actual bytes so the normal Save button can post them unchanged.
+    const res = await fetch(slice.audio_url);
+    ui.sliceBlob = new File([await res.blob()], "reference.wav", { type: "audio/wav" });
+    ui.sliceText = slice.transcript;
+    root.querySelector(".slice-audio").src = URL.createObjectURL(ui.sliceBlob);
+    result.classList.remove("hidden");
+  }
+
+  root.querySelector(".analyze-btn").addEventListener("click", async () => {
+    const file = longFile.files[0];
+    const transcript = longText.value.trim();
+    if (!file) return setLongMsg("Pick your recording first.", "err");
+    if (!transcript) return setLongMsg("Paste the transcript too.", "err");
+
+    setLongMsg("Analysing…");
+    const form = new FormData();
+    form.append("transcript", transcript);
+    form.append("audio", file, file.name);
+    try {
+      const info = await api("/api/reference/analyze", { method: "POST", body: form });
+      ui.session = info.id;
+      ui.sentenceCount = info.sentences.length;
+      firstIn.max = lastIn.max = info.sentences.length;
+      root.querySelector(".slice-stats").textContent =
+        `${info.total_seconds}s recording · ${info.sentences.length} sentences · ${info.pause_count} pauses found`;
+      await applySlice(info.proposal);
+      setLongMsg("Play it and read along. Adjust the sentence range if it drifts.", "ok");
+    } catch (err) {
+      setLongMsg(err.message, "err");
+    }
+  });
+
+  async function reslice() {
+    if (!ui.session) return;
+    const first = Math.max(1, Number(firstIn.value) || 1);
+    const last = Math.max(first, Number(lastIn.value) || first);
+    setLongMsg("Re-cutting…");
+    try {
+      const slice = await api("/api/reference/slice", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ id: ui.session, first_sentence: first, last_sentence: last }),
+      });
+      await applySlice(slice);
+      setLongMsg("Updated.", "ok");
+    } catch (err) {
+      setLongMsg(err.message, "err");
+    }
+  }
+  firstIn.addEventListener("change", reslice);
+  lastIn.addEventListener("change", reslice);
 
   ui.pickPrompt();
   return ui;

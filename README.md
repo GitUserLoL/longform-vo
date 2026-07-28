@@ -161,24 +161,22 @@ Renders land in `outputs/` and are listed in the UI.
 ### Already have a long recording?
 
 If what you have is a few minutes of yourself talking plus a plain transcript
-with no timestamps, `prepare_reference.py` cuts a usable reference out of it:
+with no timestamps, use the **Long recording** tab when creating a voice or
+adding a take. Drop in the audio and the transcript, press *Find a reference
+clip*, and it proposes a window — showing you the clip to play, the sentences
+inside it, and the exact stretch of audio it used. Nudge the sentence range if
+it drifted, then save it like any other voice.
 
-```bash
-./prepare_reference.py --audio me.m4a --transcript me.txt --out voices/me.wav
-```
-
-It writes the clip and a `.txt` next to it holding **only** the sentences that
-fall inside the clip — which is the part that's otherwise tedious to work out by
-hand. No markers, forced alignment, or speech-recognition pass involved: the
+No markers, forced alignment, or speech-recognition pass involved: the
 transcript is in the same order as the audio, so sentence position maps to time
 by character count, and each cut is then snapped to a real pause in the
 waveform. On a 62-second test recording that lands within ~0.3s of the true
 boundary anywhere in the file.
 
-Play the clip, read the transcript it printed, and check they match. If they've
-drifted, pick the sentences yourself:
+The same thing from the CLI, for batches:
 
 ```bash
+./prepare_reference.py --audio me.m4a --transcript me.txt --out voices/me.wav
 ./prepare_reference.py --audio me.m4a --transcript me.txt --list-sentences
 ./prepare_reference.py --audio me.m4a --transcript me.txt --sentences 4-9
 ```
@@ -323,11 +321,12 @@ clone from an English reference and render in another language.
 ```
 app.py                 FastAPI server + REST API
 clone.py               CLI entry point
-prepare_reference.py   Cut a reference clip + matching transcript from a long take
+prepare_reference.py   CLI for the reference cutter (same logic as the UI tab)
 voice_cloner/
   engine.py            Model loading, device resolution, prompt cache,
                        per-style routing, instruct-driven modes
   chunker.py           Script → sentence-aware chunks + [style] tags
+  reference.py         Align a plain transcript to a long recording, cut a clip
   audio.py             Trim, level-match, fade, stitch
   profiles.py          Voice profiles and their emotion takes
 web/                   Vanilla HTML/CSS/JS front end (no build step)
