@@ -10,6 +10,12 @@ outputs/*
 !voices/.gitkeep
 !outputs/.gitkeep
 
+# Transcript sidecars written next to a reference clip. The clip itself is
+# already covered by the audio rules below, but its transcript is plain text.
+reference.txt
+transcript.txt
+*.reference.txt
+
 # Any stray audio anywhere in the tree
 *.wav
 *.mp3

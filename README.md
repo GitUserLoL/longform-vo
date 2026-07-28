@@ -158,6 +158,43 @@ Renders land in `outputs/` and are listed in the UI.
 > it works out of the box. If you serve this to another machine on your network,
 > the browser will block the mic unless you add HTTPS.
 
+### Already have a long recording?
+
+If what you have is a few minutes of yourself talking plus a plain transcript
+with no timestamps, `prepare_reference.py` cuts a usable reference out of it:
+
+```bash
+./prepare_reference.py --audio me.m4a --transcript me.txt --out voices/me.wav
+```
+
+It writes the clip and a `.txt` next to it holding **only** the sentences that
+fall inside the clip — which is the part that's otherwise tedious to work out by
+hand. No markers, forced alignment, or speech-recognition pass involved: the
+transcript is in the same order as the audio, so sentence position maps to time
+by character count, and each cut is then snapped to a real pause in the
+waveform. On a 62-second test recording that lands within ~0.3s of the true
+boundary anywhere in the file.
+
+Play the clip, read the transcript it printed, and check they match. If they've
+drifted, pick the sentences yourself:
+
+```bash
+./prepare_reference.py --audio me.m4a --transcript me.txt --list-sentences
+./prepare_reference.py --audio me.m4a --transcript me.txt --sentences 4-9
+```
+
+**Don't just use the whole recording.** The full reference is prepended as
+context to *every* chunk, so it slows the entire render without improving the
+clone. Measured on the 1.7B model:
+
+| Reference length | Time per chunk |
+|---|---|
+| 11s | 6.4s |
+| 22s | 8.8s |
+| 62s | 9.6s — **1.5× slower than 11s** |
+
+10–20 seconds is the sweet spot.
+
 ### Recording a good reference
 
 The reference clip is the single biggest lever on output quality.
@@ -286,6 +323,7 @@ clone from an English reference and render in another language.
 ```
 app.py                 FastAPI server + REST API
 clone.py               CLI entry point
+prepare_reference.py   Cut a reference clip + matching transcript from a long take
 voice_cloner/
   engine.py            Model loading, device resolution, prompt cache,
                        per-style routing, instruct-driven modes
@@ -293,7 +331,7 @@ voice_cloner/
   audio.py             Trim, level-match, fade, stitch
   profiles.py          Voice profiles and their emotion takes
 web/                   Vanilla HTML/CSS/JS front end (no build step)
-tests/                 Chunking, tagging, and audio-stitching tests
+tests/                 Chunking, tagging, stitching, and slicing tests
 voices/                Your reference recordings   — git-ignored
 outputs/               Rendered takes              — git-ignored
 ```
