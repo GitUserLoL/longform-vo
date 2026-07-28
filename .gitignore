@@ -1,0 +1,64 @@
+# ---------------------------------------------------------------------------
+# Voice data and generated audio must never be committed.
+# The reference recordings are biometric data; the outputs may contain
+# anything that was ever typed into the script box.
+# ---------------------------------------------------------------------------
+# Note the `dir/*` form: git will not descend into an ignored *directory*, so
+# `voices/` would make the .gitkeep negation below unreachable.
+voices/*
+outputs/*
+!voices/.gitkeep
+!outputs/.gitkeep
+
+# Any stray audio anywhere in the tree
+*.wav
+*.mp3
+*.m4a
+*.flac
+*.ogg
+*.webm
+*.aac
+*.aiff
+
+# Model weights / caches
+models/
+checkpoints/
+*.safetensors
+*.bin
+*.pt
+*.pth
+*.onnx
+.cache/
+hf_cache/
+
+# Fine-tuning data
+data/
+datasets/
+training_data/
+runs/
+logs/
+wandb/
+
+# Python
+.venv/
+venv/
+env/
+__pycache__/
+*.py[cod]
+*.egg-info/
+dist/
+build/
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+
+# TLS material from the HTTPS setup step
+*.pem
+*.key
+*.crt
+
+# OS / editor
+.DS_Store
+.idea/
+.vscode/
+*.swp

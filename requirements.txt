@@ -1,0 +1,7 @@
+# Core: pulls in torch, transformers, librosa, soundfile, onnxruntime
+qwen-tts>=0.1.1
+
+# Local web UI
+fastapi>=0.115
+uvicorn[standard]>=0.30
+python-multipart>=0.0.9
