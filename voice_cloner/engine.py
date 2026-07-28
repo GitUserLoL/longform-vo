@@ -1,8 +1,20 @@
 """Qwen3-TTS wrapper tuned for Apple Silicon and long-form narration.
 
 The upstream examples assume CUDA + FlashAttention 2. Neither exists on a Mac,
-so this module resolves the right device/dtype/attention combination, keeps the
-model resident across requests, and caches the expensive per-voice clone prompt.
+so this module resolves the right device/dtype/attention combination, keeps
+models resident across requests, and caches the expensive per-voice prompts.
+
+Three model variants are supported, because they have genuinely different
+capabilities:
+
+    base          clones a voice from a reference clip.  No `instruct`.
+    customvoice   9 preset speakers, styled by a text instruction.
+    voicedesign   invents a voice from a text description.
+
+Emotion for a *cloned* voice therefore comes from the reference recording, not
+from an instruction string — see `voice_cloner.profiles`. The instruct-driven
+models are exposed for preset and designed voices, including the design →
+clone workflow that turns a described voice into a reusable one.
 """
 
 from __future__ import annotations
@@ -20,15 +32,45 @@ import numpy as np  # noqa: E402
 import torch  # noqa: E402
 
 from . import audio as audio_utils  # noqa: E402
-from .chunker import Chunk, chunk_script  # noqa: E402
+from .chunker import DEFAULT_STYLE, Chunk, chunk_script  # noqa: E402
 
-DEFAULT_MODEL = "Qwen/Qwen3-TTS-12Hz-1.7B-Base"
-SMALL_MODEL = "Qwen/Qwen3-TTS-12Hz-0.6B-Base"
+MODELS: dict[str, dict[str, str]] = {
+    "base": {"1.7B": "Qwen/Qwen3-TTS-12Hz-1.7B-Base", "0.6B": "Qwen/Qwen3-TTS-12Hz-0.6B-Base"},
+    "customvoice": {
+        "1.7B": "Qwen/Qwen3-TTS-12Hz-1.7B-CustomVoice",
+        "0.6B": "Qwen/Qwen3-TTS-12Hz-0.6B-CustomVoice",
+    },
+    "voicedesign": {"1.7B": "Qwen/Qwen3-TTS-12Hz-1.7B-VoiceDesign"},
+}
+
+DEFAULT_MODEL = MODELS["base"]["1.7B"]
+SMALL_MODEL = MODELS["base"]["0.6B"]
 
 SUPPORTED_LANGUAGES = [
     "Auto", "English", "Chinese", "Japanese", "Korean", "German",
     "French", "Russian", "Portuguese", "Spanish", "Italian",
 ]
+
+#: Ready-made instructions for the instruct-capable models. Free text works
+#: too — these exist so the UI has sensible starting points.
+INSTRUCT_PRESETS: list[tuple[str, str]] = [
+    ("Excited", "Speak with bright, high energy and genuine enthusiasm."),
+    ("Warm", "Speak warmly and closely, as if smiling at a friend."),
+    ("Serious", "Speak slowly and low, with weight and gravity."),
+    ("Urgent", "Speak quickly and with pressure, like this matters right now."),
+    ("Sad", "Speak quietly and heavily, with a downward, subdued tone."),
+    ("Angry", "Speak with hard, forceful anger."),
+    ("Calm narration", "Speak in an even, unhurried documentary narration style."),
+    ("Whisper", "Speak in a soft, breathy near-whisper."),
+]
+
+#: ComfyUI-style generation controls, with the ranges that behave sensibly here.
+SAMPLING_DEFAULTS: dict[str, float] = {
+    "temperature": 0.9,
+    "top_p": 0.9,
+    "top_k": 50,
+    "repetition_penalty": 1.05,
+}
 
 
 @dataclass
@@ -71,86 +113,125 @@ class GenerationProgress:
     index: int
     total: int
     text: str
+    style: str
     seconds_elapsed: float
+
+
+def clean_sampling(params: dict | None) -> dict:
+    """Drop unset values so the model's own defaults survive."""
+    return {k: v for k, v in (params or {}).items() if v is not None}
 
 
 @dataclass
 class VoiceClonerEngine:
-    """Loads the model once and serves many generations."""
+    """Loads models once and serves many generations."""
 
     model_name: str = DEFAULT_MODEL
+    size: str = "1.7B"
     device_preference: str | None = None
-    _model: object | None = field(default=None, repr=False)
+    _models: dict[str, object] = field(default_factory=dict, repr=False)
     _config: DeviceConfig | None = field(default=None, repr=False)
     _prompt_cache: dict[str, object] = field(default_factory=dict, repr=False)
 
+    # ------------------------------------------------------------ model access
+
     @property
     def is_loaded(self) -> bool:
-        return self._model is not None
+        return bool(self._models)
 
     @property
     def device_label(self) -> str:
         return self._config.label if self._config else "not loaded"
 
-    def load(self, log: Callable[[str], None] = print) -> None:
-        """Load weights onto the resolved device (downloads on first run)."""
-        if self._model is not None:
-            return
+    @property
+    def loaded_kinds(self) -> list[str]:
+        return sorted(self._models)
+
+    def model_id(self, kind: str) -> str:
+        """Resolve a kind to a Hugging Face id, honouring an explicit override."""
+        if kind == "base" and self.model_name not in MODELS["base"].values():
+            return self.model_name  # user pointed at a custom checkpoint
+        variants = MODELS[kind]
+        return variants.get(self.size) or next(iter(variants.values()))
+
+    def load(self, kind: str = "base", log: Callable[[str], None] = print) -> object:
+        """Load one model variant onto the resolved device (downloads on first use)."""
+        if kind in self._models:
+            return self._models[kind]
+        if kind not in MODELS:
+            raise ValueError(f"Unknown model kind {kind!r}; expected one of {sorted(MODELS)}.")
 
         from qwen_tts import Qwen3TTSModel
 
-        config = resolve_device(self.device_preference)
-        log(f"Loading {self.model_name} on {config.label} …")
+        config = self._config or resolve_device(self.device_preference)
+        model_id = self.model_id(kind)
+        log(f"Loading {model_id} on {config.label} …")
         started = time.time()
 
-        try:
-            model = Qwen3TTSModel.from_pretrained(
-                self.model_name,
-                device_map=config.device,
-                dtype=config.dtype,
-                attn_implementation=config.attn_implementation,
+        def _build(cfg: DeviceConfig):
+            return Qwen3TTSModel.from_pretrained(
+                model_id,
+                device_map=cfg.device,
+                dtype=cfg.dtype,
+                attn_implementation=cfg.attn_implementation,
             )
-        except Exception as exc:  # noqa: BLE001 - surface the real cause, then retry safely
+
+        try:
+            model = _build(config)
+        except Exception as exc:  # noqa: BLE001 - surface the cause, then retry safely
             if config.device != "mps":
                 raise
             log(f"bfloat16/SDPA load failed on MPS ({exc}); retrying in float32/eager.")
             config = DeviceConfig("mps", torch.float32, "eager")
-            model = Qwen3TTSModel.from_pretrained(
-                self.model_name,
-                device_map=config.device,
-                dtype=config.dtype,
-                attn_implementation=config.attn_implementation,
-            )
+            model = _build(config)
 
-        self._model = model
+        self._models[kind] = model
         self._config = config
-        log(f"Model ready in {time.time() - started:.1f}s on {config.label}.")
+        log(f"{kind} ready in {time.time() - started:.1f}s on {config.label}.")
+        return model
 
-    def unload(self) -> None:
-        self._model = None
-        self._prompt_cache.clear()
+    def unload(self, kind: str | None = None) -> None:
+        """Free one model, or all of them, and drop dependent caches."""
+        if kind is None:
+            self._models.clear()
+            self._prompt_cache.clear()
+        else:
+            self._models.pop(kind, None)
+            if kind == "base":
+                self._prompt_cache.clear()
         if torch.backends.mps.is_available():
             torch.mps.empty_cache()
+
+    def supported_speakers(self) -> list[str]:
+        """Preset speaker names offered by the CustomVoice model."""
+        model = self.load("customvoice")
+        try:
+            return list(model.get_supported_speakers())
+        except Exception:  # noqa: BLE001 - never let a UI lookup break the request
+            return []
+
+    # ----------------------------------------------------------------- prompts
 
     def build_prompt(
         self,
         voice_id: str,
         ref_audio: str,
         ref_text: str,
+        style: str = DEFAULT_STYLE,
         x_vector_only: bool = False,
     ) -> object:
-        """Extract and cache the speaker prompt for a voice profile.
+        """Extract and cache the speaker prompt for one style of one voice.
 
         Feature extraction is the slow part of cloning, so it runs once per
-        voice and is reused for every chunk of every take.
+        (voice, style) and is reused for every chunk of every take.
         """
-        cache_key = f"{voice_id}:{x_vector_only}:{hash(ref_text)}"
+        cache_key = f"{voice_id}:{style}:{x_vector_only}:{hash(ref_text)}"
         cached = self._prompt_cache.get(cache_key)
         if cached is not None:
             return cached
 
-        assert self._model is not None, "call load() first"
-        prompt = self._model.create_voice_clone_prompt(
+        model = self.load("base")
+        prompt = model.create_voice_clone_prompt(
             ref_audio=ref_audio,
             ref_text=ref_text,
             x_vector_only_mode=x_vector_only,
@@ -158,25 +239,47 @@ class VoiceClonerEngine:
         self._prompt_cache[cache_key] = prompt
         return prompt
 
+    def build_style_prompts(self, profile, styles: Iterable[str] | None = None) -> dict[str, object]:
+        """Build one prompt per emotional take on a profile.
+
+        Only the styles actually needed are built, so a script that never says
+        `[excited]` does not pay to extract the excited reference.
+        """
+        wanted = set(styles) if styles is not None else set(profile.takes)
+        prompts: dict[str, object] = {}
+        for style in wanted:
+            take = profile.take_for(style)
+            if not take or not take.exists():
+                continue
+            prompts[style] = self.build_prompt(
+                voice_id=profile.id,
+                ref_audio=str(take.audio_file),
+                ref_text=take.ref_text,
+                style=take.style,
+            )
+        return prompts
+
     def invalidate_voice(self, voice_id: str) -> None:
         for key in [k for k in self._prompt_cache if k.startswith(f"{voice_id}:")]:
             self._prompt_cache.pop(key, None)
 
+    # -------------------------------------------------------------- generation
+
     def generate_chunks(
         self,
         chunks: Iterable[Chunk],
-        prompt: object,
+        prompts: dict[str, object],
         language: str = "English",
         on_progress: Callable[[GenerationProgress], None] | None = None,
         **generate_kwargs,
     ) -> tuple[list[np.ndarray], int]:
-        """Generate each chunk against a shared voice prompt.
+        """Generate each chunk against the prompt for its style.
 
         Chunks are generated one at a time rather than batched: batching pads
         every item to the longest sequence, which on unified memory costs more
         than it saves and makes progress reporting useless.
         """
-        assert self._model is not None, "call load() first"
+        model = self.load("base")
         chunks = list(chunks)
         waves: list[np.ndarray] = []
         sample_rate = 24000
@@ -187,13 +290,17 @@ class VoiceClonerEngine:
         generate_kwargs.setdefault("non_streaming_mode", True)
         # Long narration is where codec loops show up; a light penalty is cheap
         # insurance against a chunk degenerating into repeated phonemes.
-        generate_kwargs.setdefault("repetition_penalty", 1.05)
+        generate_kwargs.setdefault("repetition_penalty", SAMPLING_DEFAULTS["repetition_penalty"])
+
+        fallback = prompts.get(DEFAULT_STYLE) or next(iter(prompts.values()), None)
+        if fallback is None:
+            raise ValueError("No usable reference take for this voice.")
 
         for index, chunk in enumerate(chunks):
-            wavs, sample_rate = self._model.generate_voice_clone(
+            wavs, sample_rate = model.generate_voice_clone(
                 text=chunk.text,
                 language=language,
-                voice_clone_prompt=prompt,
+                voice_clone_prompt=prompts.get(chunk.style, fallback),
                 **generate_kwargs,
             )
             waves.append(audio_utils.to_mono(np.asarray(wavs[0], dtype=np.float32)))
@@ -203,6 +310,7 @@ class VoiceClonerEngine:
                         index=index + 1,
                         total=len(chunks),
                         text=chunk.text,
+                        style=chunk.style,
                         seconds_elapsed=time.time() - started,
                     )
                 )
@@ -212,7 +320,39 @@ class VoiceClonerEngine:
     def render_script(
         self,
         script: str,
-        prompt: object,
+        prompts: dict[str, object],
+        language: str = "English",
+        max_chars: int = 220,
+        sentence_pause: float = 0.28,
+        paragraph_pause: float = 0.62,
+        default_style: str = DEFAULT_STYLE,
+        on_progress: Callable[[GenerationProgress], None] | None = None,
+        **generate_kwargs,
+    ) -> tuple[np.ndarray, int, list[Chunk]]:
+        """Full long-form path: chunk → generate per style → stitch."""
+        chunks = chunk_script(
+            script,
+            max_chars=max_chars,
+            sentence_pause=sentence_pause,
+            paragraph_pause=paragraph_pause,
+            default_style=default_style,
+        )
+        if not chunks:
+            return np.zeros(0, dtype=np.float32), 24000, []
+
+        waves, sample_rate = self.generate_chunks(
+            chunks, prompts, language=language, on_progress=on_progress, **generate_kwargs
+        )
+        take = audio_utils.stitch(waves, [c.pause_after for c in chunks], sample_rate)
+        return take, sample_rate, chunks
+
+    # ------------------------------------------------- instruct-driven models
+
+    def render_custom_voice(
+        self,
+        script: str,
+        speaker: str,
+        instruct: str | None = None,
         language: str = "English",
         max_chars: int = 220,
         sentence_pause: float = 0.28,
@@ -220,20 +360,62 @@ class VoiceClonerEngine:
         on_progress: Callable[[GenerationProgress], None] | None = None,
         **generate_kwargs,
     ) -> tuple[np.ndarray, int, list[Chunk]]:
-        """Full long-form path: chunk → generate → stitch."""
-        chunks = chunk_script(
-            script,
-            max_chars=max_chars,
-            sentence_pause=sentence_pause,
-            paragraph_pause=paragraph_pause,
-        )
+        """Long-form render with a preset speaker, styled by a text instruction.
+
+        `[tag]` directions in the script become per-chunk instructions here,
+        rather than selecting a reference take — this is the one path where an
+        emotion really can be described in words.
+        """
+        model = self.load("customvoice")
+        chunks = chunk_script(script, max_chars, sentence_pause, paragraph_pause)
         if not chunks:
             return np.zeros(0, dtype=np.float32), 24000, []
 
-        waves, sample_rate = self.generate_chunks(
-            chunks, prompt, language=language, on_progress=on_progress, **generate_kwargs
-        )
-        take = audio_utils.stitch(
-            waves, [c.pause_after for c in chunks], sample_rate
-        )
+        generate_kwargs.setdefault("non_streaming_mode", True)
+        generate_kwargs.setdefault("repetition_penalty", SAMPLING_DEFAULTS["repetition_penalty"])
+
+        waves: list[np.ndarray] = []
+        sample_rate = 24000
+        started = time.time()
+
+        for index, chunk in enumerate(chunks):
+            # A `[tag]` overrides the global instruction for that stretch.
+            chunk_instruct = instruct
+            if chunk.style and chunk.style != DEFAULT_STYLE:
+                chunk_instruct = f"Speak in a {chunk.style.replace('-', ' ')} tone."
+
+            wavs, sample_rate = model.generate_custom_voice(
+                text=chunk.text,
+                language=language,
+                speaker=speaker,
+                instruct=chunk_instruct or None,
+                **generate_kwargs,
+            )
+            waves.append(audio_utils.to_mono(np.asarray(wavs[0], dtype=np.float32)))
+            if on_progress:
+                on_progress(
+                    GenerationProgress(index + 1, len(chunks), chunk.text, chunk.style,
+                                       time.time() - started)
+                )
+
+        take = audio_utils.stitch(waves, [c.pause_after for c in chunks], sample_rate)
         return take, sample_rate, chunks
+
+    def design_voice(
+        self,
+        text: str,
+        instruct: str,
+        language: str = "English",
+        **generate_kwargs,
+    ) -> tuple[np.ndarray, int]:
+        """Invent a voice from a natural-language description.
+
+        Useful on its own, and as step one of design → clone: the clip this
+        returns can be registered as a voice take and reused like any other.
+        """
+        model = self.load("voicedesign")
+        generate_kwargs.setdefault("non_streaming_mode", True)
+        wavs, sample_rate = model.generate_voice_design(
+            text=text, language=language, instruct=instruct, **generate_kwargs
+        )
+        return audio_utils.to_mono(np.asarray(wavs[0], dtype=np.float32)), sample_rate

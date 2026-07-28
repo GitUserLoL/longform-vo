@@ -232,3 +232,72 @@ blockquote {
 ::-webkit-scrollbar { width: 9px; height: 9px; }
 ::-webkit-scrollbar-thumb { background: var(--line); border-radius: 99px; }
 ::-webkit-scrollbar-thumb:hover { background: var(--muted); }
+
+/* ------------------------------------------------------------ mode tabs */
+.mode-tabs {
+  display: flex; gap: 4px; padding: 4px; margin-bottom: 14px;
+  background: var(--panel-2); border: 1px solid var(--line); border-radius: 10px;
+}
+.mtab {
+  flex: 1; border: none; background: transparent; color: var(--muted);
+  padding: 7px 10px; font-size: 12.5px; border-radius: 7px;
+}
+.mtab.active { background: var(--panel); color: var(--text); box-shadow: var(--shadow); }
+.mode-panel.hidden { display: none; }
+.wide { width: 100%; }
+.hint.strong { color: var(--text); font-weight: 600; margin-bottom: 10px; }
+
+/* ---------------------------------------------------------------- chips */
+.chips { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 8px; }
+.chip {
+  font-size: 12px; padding: 5px 10px; border-radius: 999px;
+  background: var(--panel-2); border: 1px solid var(--line); color: var(--muted);
+}
+.chip:hover { color: var(--text); border-color: var(--accent-dim); }
+
+/* --------------------------------------------------- voices with takes */
+.voice { display: block; padding: 0; overflow: hidden; }
+.voice-row { display: flex; align-items: center; gap: 10px; padding: 10px 12px; }
+.style-pills { display: flex; flex-wrap: wrap; gap: 4px; margin-top: 4px; }
+.pill {
+  font-size: 10.5px; padding: 2px 7px; border-radius: 999px;
+  background: color-mix(in srgb, var(--accent) 16%, transparent);
+  color: var(--accent); border: 1px solid color-mix(in srgb, var(--accent) 30%, transparent);
+}
+.pill.base { background: var(--panel); color: var(--muted); border-color: var(--line); }
+.pill.inline { margin-right: 4px; }
+
+.takes { padding: 0 12px 12px; display: grid; gap: 6px; }
+.takes.hidden { display: none; }
+.take {
+  display: flex; align-items: center; gap: 8px;
+  padding: 6px 9px; background: var(--bg); border: 1px solid var(--line); border-radius: 8px;
+}
+.take-style { font-size: 12px; font-weight: 600; min-width: 68px; }
+.take audio { height: 30px; flex: 1; min-width: 0; }
+.take-dur { font-size: 11px; color: var(--muted); font-variant-numeric: tabular-nums; }
+.add-take-btn { font-size: 12.5px; padding: 7px; }
+
+/* ------------------------------------------------------------- tag bar */
+.tag-bar {
+  display: flex; align-items: center; gap: 10px; flex-wrap: wrap;
+  margin-bottom: 10px; padding: 9px 11px;
+  background: var(--panel-2); border: 1px solid var(--line); border-radius: 9px;
+}
+.tag-bar.hidden { display: none; }
+.tag-label { font-size: 12px; color: var(--muted); }
+.tag-bar .chips { margin: 0; }
+
+/* -------------------------------------------------------- plan + warnings */
+.plan-warn, .warnings {
+  padding: 9px 13px; font-size: 12.5px; line-height: 1.5;
+  background: color-mix(in srgb, #fbbf24 12%, var(--panel));
+  border-bottom: 1px solid var(--line); color: var(--text);
+}
+.warnings {
+  border: 1px solid color-mix(in srgb, #fbbf24 35%, var(--line));
+  border-radius: 9px; margin-bottom: 14px;
+}
+.warnings.hidden { display: none; }
+.warnings p { margin: 0; }
+.plan-text { flex: 1; }

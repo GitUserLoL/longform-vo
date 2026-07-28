@@ -35,6 +35,77 @@ long-form problem specifically:
   the joins don't click.
 - **Deliberate pacing** — sentence gaps and paragraph gaps are separate, tunable
   values. Blank lines in your script become the longer pause.
+- **Emotion that survives the whole take** — see below.
+
+## Emotion and style control
+
+There is one thing worth understanding before you plan around it.
+
+**The cloning model has no `instruct` parameter.** Qwen3-TTS ships three
+variants, and only two of them accept a written style instruction:
+
+| Model | Clones your voice | Accepts "say it angrily" |
+|---|---|---|
+| `-Base` | ✅ | ❌ |
+| `-CustomVoice` | ❌ (9 preset speakers) | ✅ |
+| `-VoiceDesign` | ❌ (invents a voice) | ✅ |
+
+So for **your own voice**, emotion cannot be typed — it is copied from the
+reference recording. This project makes that the feature rather than the
+limitation.
+
+### Emotion takes
+
+A voice holds several **takes**: the same person, recorded in different
+deliveries. Record yourself neutral, then excited, then serious, and you have
+three emotional registers of your own voice. Each take is a separate reference
+clip with its own transcript.
+
+This beats a text instruction on fidelity — it is genuinely you sounding
+excited, not a model's idea of excitement applied to your timbre.
+
+### Directing a script
+
+Tag sections and the renderer switches takes mid-script:
+
+```
+Welcome back to the channel. Today we're looking at something unusual.
+
+[excited] And I mean genuinely unusual — I have never seen a build like this!
+
+[serious] But there is a catch, and it is one you need to understand
+before you spend any money.
+
+[neutral] Let's go through it step by step.
+```
+
+A style change always forces a chunk boundary, since each style is a different
+reference prompt. Tags never get spoken, and never count toward the runtime
+estimate. Ask for a style you haven't recorded and it renders in your default
+voice with a warning rather than failing halfway through a long job.
+
+In the web UI, the tag buttons above the script box insert these at the cursor
+for whichever takes the selected voice actually has.
+
+### The instruct-driven modes
+
+For the cases where a written instruction *is* supported, both other models are
+wired in:
+
+- **Preset speaker** — one of nine built-in voices plus a free-text instruction
+  ("Speak with bright, high energy"). Per-section `[tags]` become per-section
+  instructions here instead of take switches.
+- **Design a voice** — describe a voice in words and the model invents one.
+  Save it and it becomes a normal voice profile, so the invented voice gets the
+  same long-form chunking, tagging, and stitching as a cloned one. This is the
+  upstream "design → clone" workflow, done for you.
+
+### Generation controls
+
+Temperature, top-p, top-k, repetition penalty, max new tokens, and seed are all
+exposed — in the UI under *Sampling*, and as CLI flags. Set a seed when you need
+a take to be reproducible; leave it blank and every render differs, which makes
+re-rolling a bad chunk cheap.
 
 ## Requirements
 
@@ -72,11 +143,14 @@ Open **http://127.0.0.1:8765**.
    aloud and pre-fills the transcript to match — this matters, because cloning
    quality depends on the transcript matching the recording word for word. Or
    switch to *Upload* and bring your own clip (then type its transcript yourself).
-2. **Paste your script.** Blank lines between paragraphs become longer pauses.
-   The word counter estimates the finished runtime.
-3. **Render.** *Quick test* does a short single-chunk sample to check the voice
-   before you commit; *Render VO* does the full take. Progress is per-chunk with
-   a time estimate.
+2. **Add emotion takes.** Expand the voice and click *+ Add emotion take*. Name
+   the emotion (`excited`, `serious`, …) and record the same kind of passage in
+   that delivery. Do this once per register you expect to need.
+3. **Paste your script.** Blank lines between paragraphs become longer pauses.
+   Use the tag buttons to direct sections. The word counter estimates runtime.
+4. **Render.** *Quick test* does a short sample to check the voice before you
+   commit; *Render VO* does the full take. Progress is per-chunk with a time
+   estimate.
 
 Renders land in `outputs/` and are listed in the UI.
 
@@ -90,45 +164,67 @@ The reference clip is the single biggest lever on output quality.
 
 - **10–20 seconds.** Three is the documented minimum, but it shows.
 - **Read the way you want the output to sound.** The clone copies pace, energy,
-  and mood, not just timbre. A flat reference gives a flat read.
+  and mood, not just timbre. A flat reference gives a flat read. This is exactly
+  why emotion takes work.
 - **One speaker, no music, no reverb.** Close mic, quiet room.
 - **Transcribe it exactly** — every word, including stumbles if you kept them.
+- **Keep the mic, room, and distance identical across takes.** Otherwise your
+  "excited" take also sounds like a different room, and the switch is audible.
 
 ## Use the CLI
 
-For batch jobs and scripting:
+Render from a saved voice, emotion takes and all:
 
 ```bash
-./clone.py \
-  --ref voices/my-voice.wav \
-  --ref-text "The quick brown fox jumps over the lazy dog." \
-  --script script.txt \
-  --out narration.wav
+./clone.py --voice george-1a2b3c4d --script script.txt --out narration.wav
+```
+
+`--list-voices` shows the ids and which styles each one has. For a one-off clip
+that isn't a saved profile:
+
+```bash
+./clone.py --ref my_voice.wav --ref-text "exactly what I said" \
+           --text "Hello there." --out hello.wav
+```
+
+Preset speaker with a written emotion instruction:
+
+```bash
+./clone.py --speaker Ryan --instruct "Excited and fast" --script s.txt --out vo.wav
+```
+
+Invent a voice from a description:
+
+```bash
+./clone.py --design "Gravelly older man, unhurried" --text "Once upon a time." --out v.wav
 ```
 
 Reads stdin when `--script` is omitted, so it pipelines:
 
 ```bash
-cat chapter-*.txt | ./clone.py --ref ref.wav --ref-text "…" --out audiobook.wav
+cat chapter-*.txt | ./clone.py --voice george-1a2b3c4d --out audiobook.wav
 ```
 
-Useful flags: `--language`, `--max-chars`, `--sentence-pause`,
-`--paragraph-pause`, `--temperature`, `--seed` (for reproducible takes),
-`--model` (swap in the 0.6B model for ~2× speed at some quality cost),
-`--device` (`mps` / `cpu` / `cuda:0`).
+Other flags: `--language`, `--style` (starting style before any tag),
+`--max-chars`, `--sentence-pause`, `--paragraph-pause`, `--temperature`,
+`--top-p`, `--top-k`, `--repetition-penalty`, `--max-new-tokens`, `--seed`,
+`--size 0.6B` (~2× faster, some quality cost), `--device` (`mps`/`cpu`/`cuda:0`).
 
 ## Use it as a library
 
 ```python
 from voice_cloner import VoiceClonerEngine
+from voice_cloner import profiles
 
 engine = VoiceClonerEngine()
-engine.load()
+profile = profiles.get_profile("george-1a2b3c4d")
 
-prompt = engine.build_prompt("me", "ref.wav", "Exact transcript of ref.wav.")
+# One prompt per emotion take, built once and reused across the whole script.
+prompts = engine.build_style_prompts(profile)
+
 take, sample_rate, chunks = engine.render_script(
-    script=open("script.txt").read(),
-    prompt=prompt,
+    script="Calm intro.\n\n[excited] Big reveal!",
+    prompts=prompts,
     language="English",
 )
 ```
@@ -140,26 +236,43 @@ take, sample_rate, chunks = engine.render_script(
 | Chunk size | 220 chars | The read sounds choppy or over-punctuated | Long sentences drift in pitch or loop |
 | Sentence pause | 0.28s | The read feels rushed | It sounds hesitant |
 | Paragraph pause | 0.62s | You want beats between sections | Paragraphs should flow together |
-| Temperature | model default | The read is monotone | You get odd pronunciations or instability |
+| Temperature | 0.9 | The read is monotone | You get odd pronunciations or instability |
+| Top-p | 0.9 | Delivery is too samey | Output wanders off-script |
+| Repetition penalty | 1.05 | A chunk loops or stutters | Natural repeated words get mangled |
 
 If one chunk comes out wrong, re-rendering is cheap — generation is sampled, so
-each take differs. Set `--seed` when you need to reproduce one exactly.
+each take differs. Set a seed when you need to reproduce one exactly.
+
+## Speed
+
+Measured on an M4 Pro (14-core, 24 GB), 1.7B model, MPS/bfloat16:
+
+| | |
+|---|---|
+| Model load (first time in a session) | ~33 s |
+| Speaker prompt per emotion take | ~10 s, cached afterwards |
+| Generation | **~1.3× realtime** |
+
+So a 2-minute VO renders in roughly 2.5 minutes, plus a one-off ~45 s of startup.
+The 0.6B model is roughly twice as fast. Weights download once (~3.5 GB per
+model) and are cached in `~/.cache/huggingface`.
 
 ## Models
 
-| Model | Size | Notes |
-|---|---|---|
-| `Qwen/Qwen3-TTS-12Hz-1.7B-Base` | ~3.5 GB | Default. Best cloning quality |
-| `Qwen/Qwen3-TTS-12Hz-0.6B-Base` | ~1.3 GB | ~2× faster, lighter on memory |
+| Model | Size | Used by | Notes |
+|---|---|---|---|
+| `Qwen3-TTS-12Hz-1.7B-Base` | ~3.5 GB | Clone mine | Default. Best cloning quality |
+| `Qwen3-TTS-12Hz-0.6B-Base` | ~1.3 GB | `--size 0.6B` | ~2× faster, lighter on memory |
+| `Qwen3-TTS-12Hz-1.7B-CustomVoice` | ~3.5 GB | Preset speaker | 9 speakers, instruct-capable |
+| `Qwen3-TTS-12Hz-1.7B-VoiceDesign` | ~3.5 GB | Design a voice | Invents a voice from a description |
 
-Both support English, Chinese, Japanese, Korean, German, French, Russian,
+Models load lazily — the first time you use a mode, its weights download. Only
+the modes you actually use cost disk. `POST /api/model/unload` frees them again
+if you're tight on memory.
+
+All support English, Chinese, Japanese, Korean, German, French, Russian,
 Portuguese, Spanish, and Italian, including cross-lingual cloning — you can
 clone from an English reference and render in another language.
-
-The `-CustomVoice` and `-VoiceDesign` variants (preset speakers, and voices
-described in natural language) aren't wired into this UI, since it's built
-around cloning a specific person. They work through the same engine if you want
-them.
 
 ## Project layout
 
@@ -167,13 +280,21 @@ them.
 app.py                 FastAPI server + REST API
 clone.py               CLI entry point
 voice_cloner/
-  engine.py            Model loading, device resolution, prompt cache
-  chunker.py           Script → sentence-aware chunks
+  engine.py            Model loading, device resolution, prompt cache,
+                       per-style routing, instruct-driven modes
+  chunker.py           Script → sentence-aware chunks + [style] tags
   audio.py             Trim, level-match, fade, stitch
-  profiles.py          Voice profile store
+  profiles.py          Voice profiles and their emotion takes
 web/                   Vanilla HTML/CSS/JS front end (no build step)
+tests/                 Chunking, tagging, and audio-stitching tests
 voices/                Your reference recordings   — git-ignored
 outputs/               Rendered takes              — git-ignored
+```
+
+Run the tests with:
+
+```bash
+.venv/bin/python -m pytest tests/ -q
 ```
 
 `voices/` and `outputs/` are git-ignored, as are all audio files anywhere in the

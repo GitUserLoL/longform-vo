@@ -23,59 +23,93 @@
 </header>
 
 <main>
-  <!-- ============================ VOICES ============================ -->
+  <!-- ============================ VOICE ============================ -->
   <section class="panel" id="panel-voices">
     <div class="panel-head">
-      <h2>1 · Your voice</h2>
-      <button class="ghost" id="toggle-new-voice">+ New voice</button>
+      <h2>1 · Voice</h2>
     </div>
 
-    <div class="voice-list" id="voice-list">
-      <p class="empty">No voices yet — record or upload a reference clip below.</p>
+    <div class="mode-tabs" id="mode-tabs">
+      <button class="mtab active" data-mode="clone">Clone mine</button>
+      <button class="mtab" data-mode="preset">Preset speaker</button>
+      <button class="mtab" data-mode="design">Design a voice</button>
     </div>
 
-    <div class="new-voice collapsed" id="new-voice">
-      <label class="field">
-        <span>Voice name</span>
-        <input type="text" id="voice-name" placeholder="George — narration" />
-      </label>
+    <!-- ---------------------------------------------------- clone mode -->
+    <div class="mode-panel" id="pane-clone">
+      <div class="voice-list" id="voice-list">
+        <p class="empty">No voices yet — record a reference clip below.</p>
+      </div>
+      <button class="ghost wide" id="toggle-new-voice">+ New voice</button>
 
-      <div class="capture">
-        <div class="capture-tabs">
-          <button class="tab active" data-mode="record">Record</button>
-          <button class="tab" data-mode="upload">Upload</button>
-        </div>
-
-        <div class="capture-body" id="mode-record">
-          <p class="hint" id="read-prompt-label">Read this aloud, naturally, at your normal VO pace:</p>
-          <blockquote id="read-prompt"></blockquote>
-          <div class="record-row">
-            <button class="record-btn" id="record-btn"><span class="rec-dot"></span><span id="record-label">Start recording</span></button>
-            <span class="timer" id="record-timer">0.0s</span>
-            <button class="ghost" id="reroll-prompt" title="Different passage">↻</button>
-          </div>
-          <audio id="record-preview" controls hidden></audio>
-        </div>
-
-        <div class="capture-body hidden" id="mode-upload">
-          <p class="hint">WAV, MP3, M4A or FLAC. 10–20 seconds of clean, single-speaker audio works best.</p>
-          <input type="file" id="voice-file" accept="audio/*" />
+      <div class="new-voice collapsed" id="new-voice">
+        <label class="field">
+          <span>Voice name</span>
+          <input type="text" id="voice-name" placeholder="George — narration" />
+        </label>
+        <div id="capture-host"></div>
+        <div class="row-end">
+          <button class="primary" id="save-voice">Save voice</button>
+          <span class="msg" id="voice-msg"></span>
         </div>
       </div>
 
-      <label class="field">
-        <span>Transcript <em>— must match the recording word for word</em></span>
-        <textarea id="voice-text" rows="3" placeholder="Exactly what you said in the clip…"></textarea>
-      </label>
+      <!-- add an emotional take to the selected voice -->
+      <div class="new-voice collapsed" id="new-take">
+        <p class="hint strong" id="take-target">Add an emotion take</p>
+        <label class="field">
+          <span>Emotion / style name</span>
+          <input type="text" id="take-style" list="style-suggestions" placeholder="excited" />
+          <datalist id="style-suggestions"></datalist>
+          <p class="hint" id="style-hint"></p>
+        </label>
+        <div id="take-capture-host"></div>
+        <div class="row-end">
+          <button class="primary" id="save-take">Save take</button>
+          <button class="ghost" id="cancel-take">Cancel</button>
+          <span class="msg" id="take-msg"></span>
+        </div>
+      </div>
+    </div>
 
+    <!-- --------------------------------------------------- preset mode -->
+    <div class="mode-panel hidden" id="pane-preset">
+      <p class="hint">
+        Nine built-in speakers. Unlike cloning, these accept a written
+        emotion instruction — the model was trained for it.
+      </p>
       <label class="field inline">
-        <span>Language</span>
-        <select id="voice-language"></select>
+        <span>Speaker</span>
+        <select id="preset-speaker"><option>loading…</option></select>
       </label>
+      <label class="field">
+        <span>How should it be spoken?</span>
+        <textarea id="preset-instruct" rows="2" placeholder="Speak with bright, high energy and genuine enthusiasm."></textarea>
+      </label>
+      <div class="chips" id="instruct-presets"></div>
+    </div>
 
+    <!-- --------------------------------------------------- design mode -->
+    <div class="mode-panel hidden" id="pane-design">
+      <p class="hint">
+        Describe a voice and the model invents one. Save it and it becomes a
+        normal voice you can render long scripts with.
+      </p>
+      <label class="field">
+        <span>Voice description</span>
+        <textarea id="design-instruct" rows="3" placeholder="Male, late fifties, gravelly and unhurried. Warm but weary, like a documentary narrator who has seen a lot."></textarea>
+      </label>
+      <label class="field">
+        <span>Sample line to speak</span>
+        <textarea id="design-text" rows="2">There are places on this coast that have not changed in a hundred years.</textarea>
+      </label>
+      <label class="field">
+        <span>Save as voice named <em>— leave blank to just audition it</em></span>
+        <input type="text" id="design-save-as" placeholder="Documentary narrator" />
+      </label>
       <div class="row-end">
-        <button class="primary" id="save-voice">Save voice</button>
-        <span class="msg" id="voice-msg"></span>
+        <button class="primary" id="design-btn">Generate voice</button>
+        <span class="msg" id="design-msg"></span>
       </div>
     </div>
   </section>
@@ -87,10 +121,15 @@
       <span class="counter" id="script-counter">0 words · ~0:00</span>
     </div>
 
-    <textarea id="script" rows="12" placeholder="Paste your VO script here.&#10;&#10;Leave a blank line between paragraphs — those become longer pauses in the read."></textarea>
+    <div class="tag-bar hidden" id="tag-bar">
+      <span class="tag-label">Insert direction:</span>
+      <div class="chips" id="style-chips"></div>
+    </div>
+
+    <textarea id="script" rows="12" placeholder="Paste your VO script here.&#10;&#10;Leave a blank line between paragraphs — those become longer pauses.&#10;&#10;Use [excited] or [serious] to switch emotion mid-script."></textarea>
 
     <details class="settings">
-      <summary>Render settings</summary>
+      <summary>Pacing</summary>
       <div class="settings-grid">
         <label class="field inline">
           <span>Language</span>
@@ -107,6 +146,32 @@
         <label class="field inline">
           <span>Paragraph pause <em id="para-pause-val">0.62</em>s</span>
           <input type="range" id="paragraph-pause" min="0" max="2.5" step="0.02" value="0.62" />
+        </label>
+      </div>
+    </details>
+
+    <details class="settings">
+      <summary>Sampling</summary>
+      <div class="settings-grid">
+        <label class="field inline">
+          <span>Temperature <em id="temp-val">0.90</em></span>
+          <input type="range" id="temperature" min="0.1" max="1.5" step="0.05" value="0.9" />
+        </label>
+        <label class="field inline">
+          <span>Top-p <em id="topp-val">0.90</em></span>
+          <input type="range" id="top-p" min="0.1" max="1" step="0.05" value="0.9" />
+        </label>
+        <label class="field inline">
+          <span>Top-k <em id="topk-val">50</em></span>
+          <input type="range" id="top-k" min="0" max="100" step="5" value="50" />
+        </label>
+        <label class="field inline">
+          <span>Repetition penalty <em id="rep-val">1.05</em></span>
+          <input type="range" id="repetition-penalty" min="1" max="1.5" step="0.01" value="1.05" />
+        </label>
+        <label class="field inline">
+          <span>Seed <em>— blank is random</em></span>
+          <input type="text" id="seed" placeholder="random" inputmode="numeric" />
         </label>
       </div>
     </details>
@@ -129,6 +194,8 @@
       <p class="progress-msg" id="progress-msg"></p>
     </div>
 
+    <div class="warnings hidden" id="warnings"></div>
+
     <div class="result hidden" id="result">
       <audio id="result-audio" controls></audio>
       <div class="result-meta">
@@ -143,6 +210,36 @@
     </div>
   </section>
 </main>
+
+<!-- Reusable record/upload capture block, cloned into both voice and take forms -->
+<template id="capture-template">
+  <div class="capture">
+    <div class="capture-tabs">
+      <button class="tab active" data-cmode="record" type="button">Record</button>
+      <button class="tab" data-cmode="upload" type="button">Upload</button>
+    </div>
+    <div class="capture-body" data-body="record">
+      <p class="hint read-lead">Read this aloud, in the delivery you want to clone:</p>
+      <blockquote class="read-prompt"></blockquote>
+      <div class="record-row">
+        <button class="record-btn" type="button"><span class="rec-dot"></span><span class="record-label">Start recording</span></button>
+        <span class="timer">0.0s</span>
+        <button class="ghost reroll" type="button" title="Different passage">↻</button>
+      </div>
+      <audio class="record-preview" controls hidden></audio>
+    </div>
+    <div class="capture-body hidden" data-body="upload">
+      <p class="hint">WAV, MP3, M4A or FLAC. 10–20 seconds of clean, single-speaker audio.</p>
+      <input type="file" class="voice-file" accept="audio/*" />
+    </div>
+    <div class="capture-body" data-always>
+      <label class="field">
+        <span>Transcript <em>— must match the recording word for word</em></span>
+        <textarea class="voice-text" rows="3" placeholder="Exactly what you said in the clip…"></textarea>
+      </label>
+    </div>
+  </div>
+</template>
 
 <script src="/static/app.js"></script>
 </body>

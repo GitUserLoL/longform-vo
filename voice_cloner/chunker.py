@@ -38,6 +38,13 @@ _AMBIGUOUS_ABBREVIATIONS = {
 }
 
 
+#: An inline direction such as `[excited]`, on its own or leading a sentence.
+#: Everything after it is read in that style until the next tag.
+STYLE_TAG = re.compile(r"\[\s*([A-Za-z][\w \-]{0,30}?)\s*\]")
+
+DEFAULT_STYLE = "neutral"
+
+
 @dataclass
 class Chunk:
     """One unit of generation."""
@@ -47,6 +54,8 @@ class Chunk:
     pause_after: float
     #: True when this chunk ends a paragraph.
     ends_paragraph: bool
+    #: Which emotional take to render this chunk with.
+    style: str = DEFAULT_STYLE
 
 
 def _should_rejoin(previous: str, following: str) -> bool:
@@ -122,44 +131,85 @@ def _split_oversized(sentence: str, max_chars: int) -> list[str]:
     return final
 
 
+def _split_styled_segments(paragraph: str, entry_style: str) -> list[tuple[str, str]]:
+    """Break a paragraph into (style, text) runs at each `[tag]`.
+
+    The style carries forward across paragraphs, so tagging once at the top of
+    a section styles the whole section.
+    """
+    parts = STYLE_TAG.split(paragraph)
+    segments: list[tuple[str, str]] = []
+    style = entry_style
+
+    # re.split with one capture group alternates: text, tag, text, tag, …
+    for index, part in enumerate(parts):
+        if index % 2 == 1:
+            style = part.strip().lower().replace(" ", "-")
+            continue
+        text = part.strip()
+        if text:
+            segments.append((style, text))
+
+    return segments or [(style, "")]
+
+
+def _pack(sentences: list[str], max_chars: int) -> list[str]:
+    """Greedily fill chunks up to `max_chars` without breaking sentences."""
+    packed: list[str] = []
+    buffer = ""
+    for sentence in sentences:
+        candidate = f"{buffer} {sentence}".strip() if buffer else sentence
+        if len(candidate) > max_chars and buffer:
+            packed.append(buffer)
+            buffer = sentence
+        else:
+            buffer = candidate
+    if buffer:
+        packed.append(buffer)
+    return packed
+
+
 def chunk_script(
     script: str,
     max_chars: int = 220,
     sentence_pause: float = 0.28,
     paragraph_pause: float = 0.62,
+    default_style: str = DEFAULT_STYLE,
 ) -> list[Chunk]:
     """Turn a raw script into ordered chunks with the pause that follows each.
 
     Sentences are packed greedily up to `max_chars` so short lines are batched
     together rather than each becoming its own generation (fewer, longer chunks
-    sound more continuous). Blank lines in the script become paragraph breaks
-    and get a longer pause.
+    sound more continuous). Blank lines become paragraph breaks with a longer
+    pause, and `[style]` tags switch which emotional take renders what follows.
+    A style change always forces a chunk boundary, since each style is a
+    different reference prompt.
     """
     paragraphs = [p.strip() for p in re.split(r"\n\s*\n", script) if p.strip()]
     chunks: list[Chunk] = []
+    style = default_style
 
     for para_index, paragraph in enumerate(paragraphs):
         # Collapse single newlines inside a paragraph into spaces.
         paragraph = re.sub(r"\s*\n\s*", " ", paragraph)
-        sentences: list[str] = []
-        for sentence in split_sentences(paragraph):
-            sentences.extend(_split_oversized(sentence, max_chars))
-
-        packed: list[str] = []
-        buffer = ""
-        for sentence in sentences:
-            candidate = f"{buffer} {sentence}".strip() if buffer else sentence
-            if len(candidate) > max_chars and buffer:
-                packed.append(buffer)
-                buffer = sentence
-            else:
-                buffer = candidate
-        if buffer:
-            packed.append(buffer)
-
         is_last_paragraph = para_index == len(paragraphs) - 1
-        for i, text in enumerate(packed):
-            last_in_paragraph = i == len(packed) - 1
+
+        segments = _split_styled_segments(paragraph, style)
+        style = segments[-1][0]  # carries into the next paragraph
+
+        # Chunk each styled run, then flatten so pauses can be assigned across
+        # the whole paragraph rather than per run.
+        para_chunks: list[tuple[str, str]] = []
+        for segment_style, text in segments:
+            if not text:
+                continue
+            sentences: list[str] = []
+            for sentence in split_sentences(text):
+                sentences.extend(_split_oversized(sentence, max_chars))
+            para_chunks.extend((segment_style, packed) for packed in _pack(sentences, max_chars))
+
+        for i, (chunk_style, text) in enumerate(para_chunks):
+            last_in_paragraph = i == len(para_chunks) - 1
             if last_in_paragraph:
                 pause = 0.0 if is_last_paragraph else paragraph_pause
             else:
@@ -169,13 +219,25 @@ def chunk_script(
                     text=text,
                     pause_after=pause,
                     ends_paragraph=last_in_paragraph,
+                    style=chunk_style,
                 )
             )
 
     return chunks
 
 
+def styles_used(script: str, default_style: str = DEFAULT_STYLE) -> list[str]:
+    """Every style a script references, so the UI can warn about missing takes."""
+    found = [default_style]
+    for tag in STYLE_TAG.findall(script):
+        name = tag.strip().lower().replace(" ", "-")
+        if name not in found:
+            found.append(name)
+    return found
+
+
 def estimate_duration(script: str, words_per_minute: float = 150.0) -> float:
     """Rough spoken length in seconds, for showing the user before they render."""
-    words = len(re.findall(r"\b[\w']+\b", script))
+    spoken = STYLE_TAG.sub(" ", script)  # direction tags are not read aloud
+    words = len(re.findall(r"\b[\w']+\b", spoken))
     return words / words_per_minute * 60.0

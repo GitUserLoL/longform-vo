@@ -18,18 +18,21 @@ from pathlib import Path
 import numpy as np
 import soundfile as sf
 from fastapi import FastAPI, File, Form, HTTPException, UploadFile
-from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, Response
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
 from voice_cloner import audio as audio_utils
 from voice_cloner import profiles as profile_store
-from voice_cloner.chunker import chunk_script, estimate_duration
+from voice_cloner.chunker import DEFAULT_STYLE, chunk_script, estimate_duration, styles_used
 from voice_cloner.engine import (
     DEFAULT_MODEL,
+    INSTRUCT_PRESETS,
+    SAMPLING_DEFAULTS,
     SUPPORTED_LANGUAGES,
     GenerationProgress,
     VoiceClonerEngine,
+    clean_sampling,
 )
 
 ROOT = Path(__file__).resolve().parent
@@ -59,8 +62,9 @@ class Job:
     finished_at: float | None = None
     audio_path: str | None = None
     error: str | None = None
-    chunk_texts: list[str] = field(default_factory=list)
+    chunks: list[dict] = field(default_factory=list)
     duration_seconds: float = 0.0
+    warnings: list[str] = field(default_factory=list)
 
     def as_dict(self) -> dict:
         elapsed = (self.finished_at or time.time()) - self.started_at
@@ -73,7 +77,8 @@ class Job:
             "total": self.total,
             "elapsed": round(elapsed, 1),
             "error": self.error,
-            "chunk_texts": self.chunk_texts,
+            "chunks": self.chunks,
+            "warnings": self.warnings,
             "duration_seconds": round(self.duration_seconds, 2),
             "audio_url": f"/api/jobs/{self.id}/audio" if self.audio_path else None,
         }
@@ -82,17 +87,12 @@ class Job:
 JOBS: dict[str, Job] = {}
 
 
-def _ensure_model(job: Job) -> None:
-    with load_lock:
-        if not engine.is_loaded:
-            job.status = "loading"
-            job.message = "Loading model (first run downloads ~3.5 GB) …"
-            engine.load(log=lambda msg: setattr(job, "message", msg))
-
-
 def _run_job(job: Job, fn) -> None:
     try:
-        _ensure_model(job)
+        with load_lock:
+            if not engine.is_loaded:
+                job.status = "loading"
+                job.message = "Loading model (first run downloads ~3.5 GB) …"
         job.status = "running"
         with generation_lock:
             fn(job)
@@ -113,6 +113,72 @@ def _start_job(kind: str, fn) -> Job:
     return job
 
 
+def _progress_reporter(job: Job):
+    def on_progress(progress: GenerationProgress) -> None:
+        job.current = progress.index
+        job.total = progress.total
+        per_chunk = progress.seconds_elapsed / max(progress.index, 1)
+        remaining = per_chunk * (progress.total - progress.index)
+        style = f" · {progress.style}" if progress.style != DEFAULT_STYLE else ""
+        job.message = f"Chunk {progress.index}/{progress.total}{style} · ~{remaining:.0f}s left"
+
+    return on_progress
+
+
+def _save_take(job: Job, take: np.ndarray, sample_rate: int, chunks, stem: str) -> None:
+    OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
+    stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
+    out_path = OUTPUT_DIR / f"{stem.replace('/', '-')}-{stamp}.wav"
+    sf.write(out_path, take, sample_rate, subtype="PCM_16")
+    job.audio_path = str(out_path)
+    job.chunks = [{"text": c.text, "style": c.style} for c in chunks]
+    job.duration_seconds = len(take) / float(sample_rate)
+
+
+def _decode_upload(raw: bytes, minimum_seconds: float = 3.0) -> tuple[bytes, float]:
+    """Turn whatever the browser sent into a clean mono WAV."""
+    if not raw:
+        raise HTTPException(400, "Empty audio upload.")
+    try:
+        import librosa
+
+        wav, sample_rate = librosa.load(io.BytesIO(raw), sr=None, mono=True)
+    except Exception as exc:  # noqa: BLE001
+        raise HTTPException(400, f"Could not decode audio: {exc}") from exc
+
+    duration = len(wav) / float(sample_rate)
+    if duration < minimum_seconds:
+        raise HTTPException(
+            400, f"Reference is {duration:.1f}s; needs at least {minimum_seconds:.0f}s (10-20s is best)."
+        )
+
+    wav = audio_utils.peak_normalize(audio_utils.trim_silence(wav, sample_rate), target_db=-3.0)
+    buffer = io.BytesIO()
+    sf.write(buffer, wav, sample_rate, format="WAV", subtype="PCM_16")
+    return buffer.getvalue(), len(wav) / float(sample_rate)
+
+
+def _profile_dict(p) -> dict:
+    return {
+        "id": p.id,
+        "name": p.name,
+        "language": p.language,
+        "created_at": p.created_at,
+        "notes": p.notes,
+        "styles": p.styles,
+        "takes": [
+            {
+                "style": t.style,
+                "ref_text": t.ref_text,
+                "duration_seconds": round(t.duration_seconds, 1),
+                "audio_url": f"/api/voices/{p.id}/takes/{t.style}/audio",
+                "missing": not t.exists(),
+            }
+            for t in sorted(p.takes.values(), key=lambda t: (t.style != DEFAULT_STYLE, t.style))
+        ],
+    }
+
+
 # ------------------------------------------------------------------- endpoints
 
 
@@ -126,36 +192,34 @@ def status() -> dict:
     return {
         "model": engine.model_name,
         "loaded": engine.is_loaded,
+        "loaded_kinds": engine.loaded_kinds,
         "device": engine.device_label,
         "languages": SUPPORTED_LANGUAGES,
+        "suggested_styles": [{"name": n, "hint": h} for n, h in profile_store.SUGGESTED_STYLES],
+        "instruct_presets": [{"name": n, "text": t} for n, t in INSTRUCT_PRESETS],
+        "sampling_defaults": SAMPLING_DEFAULTS,
         "voice_count": len(profile_store.list_profiles()),
     }
 
 
-@app.post("/api/model/load")
-def load_model() -> dict:
-    job = _start_job("load", lambda _job: None)
-    return job.as_dict()
+@app.post("/api/model/unload")
+def unload_model(kind: str | None = None) -> dict:
+    engine.unload(kind)
+    return {"loaded_kinds": engine.loaded_kinds}
+
+
+@app.get("/api/speakers")
+def speakers() -> dict:
+    """Preset speakers for the instruct-capable CustomVoice model."""
+    return {"speakers": engine.supported_speakers()}
+
+
+# --------------------------------------------------------------------- voices
 
 
 @app.get("/api/voices")
 def list_voices() -> dict:
-    return {
-        "voices": [
-            {
-                "id": p.id,
-                "name": p.name,
-                "ref_text": p.ref_text,
-                "language": p.language,
-                "created_at": p.created_at,
-                "duration_seconds": round(p.duration_seconds, 1),
-                "notes": p.notes,
-                "audio_url": f"/api/voices/{p.id}/audio",
-                "missing": not p.exists(),
-            }
-            for p in profile_store.list_profiles()
-        ]
-    }
+    return {"voices": [_profile_dict(p) for p in profile_store.list_profiles()]}
 
 
 @app.post("/api/voices")
@@ -163,53 +227,71 @@ async def create_voice(
     name: str = Form(...),
     ref_text: str = Form(...),
     language: str = Form("English"),
+    style: str = Form(DEFAULT_STYLE),
     audio: UploadFile = File(...),
 ) -> dict:
-    raw = await audio.read()
-    if not raw:
-        raise HTTPException(400, "Empty audio upload.")
     if not ref_text.strip():
         raise HTTPException(400, "A transcript of the reference audio is required.")
-
-    # Normalize whatever the browser sent (webm/m4a/mp3/wav) into mono WAV.
-    try:
-        import librosa
-
-        wav, sample_rate = librosa.load(io.BytesIO(raw), sr=None, mono=True)
-    except Exception as exc:  # noqa: BLE001
-        raise HTTPException(400, f"Could not decode audio: {exc}") from exc
-
-    duration = len(wav) / float(sample_rate)
-    if duration < 3.0:
-        raise HTTPException(400, f"Reference is {duration:.1f}s; needs at least 3s (10-20s is best).")
-
-    wav = audio_utils.peak_normalize(audio_utils.trim_silence(wav, sample_rate), target_db=-3.0)
-    buffer = io.BytesIO()
-    sf.write(buffer, wav, sample_rate, format="WAV", subtype="PCM_16")
-
+    wav_bytes, duration = _decode_upload(await audio.read())
     profile = profile_store.create_profile(
         name=name,
-        audio_bytes=buffer.getvalue(),
+        audio_bytes=wav_bytes,
         ref_text=ref_text,
         language=language,
-        duration_seconds=len(wav) / float(sample_rate),
+        style=profile_store.normalize_style(style),
+        duration_seconds=duration,
     )
-    return {"id": profile.id, "name": profile.name, "duration_seconds": profile.duration_seconds}
+    return _profile_dict(profile)
 
 
-@app.get("/api/voices/{voice_id}/audio")
-def voice_audio(voice_id: str) -> FileResponse:
-    profile = profile_store.get_profile(voice_id)
-    if not profile or not profile.exists():
+@app.post("/api/voices/{voice_id}/takes")
+async def add_take(
+    voice_id: str,
+    ref_text: str = Form(...),
+    style: str = Form(...),
+    audio: UploadFile = File(...),
+) -> dict:
+    """Add an emotional take — the same person, delivered differently."""
+    if not ref_text.strip():
+        raise HTTPException(400, "A transcript of the reference audio is required.")
+    wav_bytes, duration = _decode_upload(await audio.read())
+    profile = profile_store.add_take(
+        voice_id,
+        audio_bytes=wav_bytes,
+        ref_text=ref_text,
+        style=profile_store.normalize_style(style),
+        duration_seconds=duration,
+    )
+    if not profile:
         raise HTTPException(404, "Voice not found.")
-    return FileResponse(profile.audio_file, media_type="audio/wav")
+    engine.invalidate_voice(voice_id)
+    return _profile_dict(profile)
+
+
+@app.get("/api/voices/{voice_id}/takes/{style}/audio")
+def take_audio(voice_id: str, style: str) -> FileResponse:
+    profile = profile_store.get_profile(voice_id)
+    take = profile.takes.get(profile_store.normalize_style(style)) if profile else None
+    if not take or not take.exists():
+        raise HTTPException(404, "Take not found.")
+    return FileResponse(take.audio_file, media_type="audio/wav")
+
+
+@app.delete("/api/voices/{voice_id}/takes/{style}")
+def remove_take(voice_id: str, style: str) -> dict:
+    profile = profile_store.delete_take(voice_id, style)
+    if not profile:
+        raise HTTPException(404, "Voice not found.")
+    engine.invalidate_voice(voice_id)
+    return _profile_dict(profile)
 
 
 class VoiceUpdate(BaseModel):
     name: str | None = None
-    ref_text: str | None = None
     language: str | None = None
     notes: str | None = None
+    ref_text: str | None = None
+    style: str | None = None
 
 
 @app.patch("/api/voices/{voice_id}")
@@ -218,7 +300,7 @@ def update_voice(voice_id: str, body: VoiceUpdate) -> dict:
     if not profile:
         raise HTTPException(404, "Voice not found.")
     engine.invalidate_voice(voice_id)  # transcript changed -> prompt is stale
-    return {"id": profile.id, "name": profile.name}
+    return _profile_dict(profile)
 
 
 @app.delete("/api/voices/{voice_id}")
@@ -229,85 +311,106 @@ def delete_voice(voice_id: str) -> dict:
     return {"deleted": voice_id}
 
 
+# --------------------------------------------------------------------- render
+
+
+class Sampling(BaseModel):
+    temperature: float | None = None
+    top_p: float | None = None
+    top_k: int | None = None
+    repetition_penalty: float | None = None
+    max_new_tokens: int | None = None
+    seed: int | None = None
+
+
 class RenderRequest(BaseModel):
-    voice_id: str
-    script: str
+    voice_id: str | None = None
+    script: str = ""
     language: str = "English"
     max_chars: int = 220
     sentence_pause: float = 0.28
     paragraph_pause: float = 0.62
-    temperature: float | None = None
-    top_p: float | None = None
+    default_style: str = DEFAULT_STYLE
+    sampling: Sampling = Sampling()
     filename: str | None = None
+
+
+def _apply_seed(seed: int | None) -> None:
+    if seed is not None:
+        import torch
+
+        torch.manual_seed(seed)
 
 
 @app.post("/api/plan")
 def plan(body: RenderRequest) -> dict:
-    """Preview how a script will be split, without generating anything."""
+    """Preview how a script will be split and styled, without generating."""
     chunks = chunk_script(
         body.script,
         max_chars=body.max_chars,
         sentence_pause=body.sentence_pause,
         paragraph_pause=body.paragraph_pause,
+        default_style=body.default_style,
     )
+    wanted = styles_used(body.script, body.default_style)
+    available: list[str] = []
+    if body.voice_id:
+        profile = profile_store.get_profile(body.voice_id)
+        available = profile.styles if profile else []
+
+    missing = [s for s in wanted if available and s not in available]
     return {
         "chunk_count": len(chunks),
-        "chunks": [{"text": c.text, "chars": len(c.text), "pause_after": c.pause_after} for c in chunks],
+        "chunks": [
+            {"text": c.text, "chars": len(c.text), "pause_after": c.pause_after, "style": c.style}
+            for c in chunks
+        ],
         "estimated_seconds": round(estimate_duration(body.script), 1),
+        "styles_used": wanted,
+        "styles_available": available,
+        "styles_missing": missing,
     }
 
 
 @app.post("/api/render")
 def render(body: RenderRequest) -> dict:
+    if not body.voice_id:
+        raise HTTPException(400, "No voice selected.")
     profile = profile_store.get_profile(body.voice_id)
     if not profile or not profile.exists():
         raise HTTPException(404, "Voice not found.")
     if not body.script.strip():
         raise HTTPException(400, "Script is empty.")
 
-    generate_kwargs = {}
-    if body.temperature is not None:
-        generate_kwargs["temperature"] = body.temperature
-    if body.top_p is not None:
-        generate_kwargs["top_p"] = body.top_p
+    sampling = clean_sampling(body.sampling.model_dump())
+    seed = sampling.pop("seed", None)
+    wanted = styles_used(body.script, body.default_style)
+    missing = [s for s in wanted if s not in profile.takes]
 
     def work(job: Job) -> None:
-        job.message = "Preparing voice prompt …"
-        prompt = engine.build_prompt(
-            voice_id=profile.id,
-            ref_audio=str(profile.audio_file),
-            ref_text=profile.ref_text,
-        )
-
-        def on_progress(progress: GenerationProgress) -> None:
-            job.current = progress.index
-            job.total = progress.total
-            per_chunk = progress.seconds_elapsed / max(progress.index, 1)
-            remaining = per_chunk * (progress.total - progress.index)
-            job.message = (
-                f"Chunk {progress.index}/{progress.total} · ~{remaining:.0f}s left"
+        if missing:
+            job.warnings.append(
+                f"No take recorded for: {', '.join(missing)} — those sections use "
+                f"'{profile.styles[0]}' instead."
             )
+        job.message = "Preparing voice prompts …"
+        _apply_seed(seed)
+        prompts = engine.build_style_prompts(profile, styles=wanted)
+        if not prompts:
+            raise ValueError("This voice has no usable reference takes.")
 
         take, sample_rate, chunks = engine.render_script(
             script=body.script,
-            prompt=prompt,
+            prompts=prompts,
             language=body.language,
             max_chars=body.max_chars,
             sentence_pause=body.sentence_pause,
             paragraph_pause=body.paragraph_pause,
-            on_progress=on_progress,
-            **generate_kwargs,
+            default_style=body.default_style,
+            on_progress=_progress_reporter(job),
+            **sampling,
         )
-
-        OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
-        stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
-        stem = (body.filename or f"{profile.id}-{stamp}").replace("/", "-")
-        out_path = OUTPUT_DIR / f"{stem}.wav"
-        sf.write(out_path, take, sample_rate, subtype="PCM_16")
-
-        job.audio_path = str(out_path)
-        job.chunk_texts = [c.text for c in chunks]
-        job.duration_seconds = len(take) / float(sample_rate)
+        _save_take(job, take, sample_rate, chunks, body.filename or profile.id)
 
     return _start_job("render", work).as_dict()
 
@@ -319,6 +422,102 @@ def preview(body: RenderRequest) -> dict:
     return render(body)
 
 
+class CustomVoiceRequest(RenderRequest):
+    speaker: str = "Ryan"
+    instruct: str | None = None
+
+
+@app.post("/api/custom-voice/render")
+def render_custom_voice(body: CustomVoiceRequest) -> dict:
+    """Render with a preset speaker, styled by a natural-language instruction.
+
+    This is the path where emotion genuinely can be described in words — the
+    CustomVoice model accepts `instruct`, while the cloning model does not.
+    """
+    if not body.script.strip():
+        raise HTTPException(400, "Script is empty.")
+
+    sampling = clean_sampling(body.sampling.model_dump())
+    seed = sampling.pop("seed", None)
+
+    def work(job: Job) -> None:
+        job.message = "Loading CustomVoice model …"
+        _apply_seed(seed)
+        take, sample_rate, chunks = engine.render_custom_voice(
+            script=body.script,
+            speaker=body.speaker,
+            instruct=body.instruct,
+            language=body.language,
+            max_chars=body.max_chars,
+            sentence_pause=body.sentence_pause,
+            paragraph_pause=body.paragraph_pause,
+            on_progress=_progress_reporter(job),
+            **sampling,
+        )
+        _save_take(job, take, sample_rate, chunks, body.filename or f"custom-{body.speaker}")
+
+    return _start_job("custom-voice", work).as_dict()
+
+
+class DesignRequest(BaseModel):
+    text: str
+    instruct: str
+    language: str = "English"
+    sampling: Sampling = Sampling()
+    #: When set, the designed clip is registered as a voice under this name.
+    save_as: str | None = None
+    style: str = DEFAULT_STYLE
+
+
+@app.post("/api/design")
+def design_voice(body: DesignRequest) -> dict:
+    """Invent a voice from a text description, optionally saving it as a voice.
+
+    Saving runs the documented design → clone workflow: the designed clip
+    becomes a reference take, so the invented voice is reusable and gets the
+    same long-form chunking as any cloned one.
+    """
+    if not body.instruct.strip():
+        raise HTTPException(400, "A voice description is required.")
+    if not body.text.strip():
+        raise HTTPException(400, "Some text to speak is required.")
+
+    sampling = clean_sampling(body.sampling.model_dump())
+    seed = sampling.pop("seed", None)
+
+    def work(job: Job) -> None:
+        job.message = "Loading VoiceDesign model …"
+        job.total = 1
+        _apply_seed(seed)
+        wav, sample_rate = engine.design_voice(
+            text=body.text, instruct=body.instruct, language=body.language, **sampling
+        )
+        job.current = 1
+
+        if body.save_as:
+            buffer = io.BytesIO()
+            sf.write(buffer, wav, sample_rate, format="WAV", subtype="PCM_16")
+            profile_store.create_profile(
+                name=body.save_as,
+                audio_bytes=buffer.getvalue(),
+                ref_text=body.text,
+                language=body.language,
+                style=profile_store.normalize_style(body.style),
+                duration_seconds=len(wav) / float(sample_rate),
+                notes=f"Designed voice. Instruction: {body.instruct}",
+            )
+            job.warnings.append(f"Saved as voice '{body.save_as}' — now usable for long-form renders.")
+
+        from voice_cloner.chunker import Chunk
+
+        _save_take(job, wav, sample_rate, [Chunk(body.text, 0.0, True)], f"design-{body.style}")
+
+    return _start_job("design", work).as_dict()
+
+
+# ----------------------------------------------------------------- jobs/output
+
+
 @app.get("/api/jobs/{job_id}")
 def job_status(job_id: str) -> JSONResponse:
     job = JOBS.get(job_id)
@@ -328,7 +527,7 @@ def job_status(job_id: str) -> JSONResponse:
 
 
 @app.get("/api/jobs/{job_id}/audio")
-def job_audio(job_id: str) -> Response:
+def job_audio(job_id: str) -> FileResponse:
     job = JOBS.get(job_id)
     if not job or not job.audio_path:
         raise HTTPException(404, "No audio for this job.")
@@ -373,14 +572,16 @@ def main() -> None:
     parser.add_argument("--host", default="127.0.0.1")
     parser.add_argument("--port", type=int, default=8765)
     parser.add_argument("--model", default=DEFAULT_MODEL, help="HF model id or local path")
+    parser.add_argument("--size", default="1.7B", choices=["1.7B", "0.6B"])
     parser.add_argument("--device", default=None, help="auto | mps | cpu | cuda:0")
     parser.add_argument("--preload", action="store_true", help="Load weights at startup")
     args = parser.parse_args()
 
     engine.model_name = args.model
+    engine.size = args.size
     engine.device_preference = args.device
     if args.preload:
-        engine.load()
+        engine.load("base")
 
     import uvicorn
 

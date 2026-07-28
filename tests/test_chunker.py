@@ -109,3 +109,56 @@ def test_stitch_output_never_clips():
 
 def test_stitch_handles_empty_input():
     assert stitch([], [], 24000).size == 0
+
+
+# ------------------------------------------------------- emotion style tags
+
+from voice_cloner.chunker import styles_used  # noqa: E402
+
+
+def test_tag_sets_style_for_following_text():
+    chunks = chunk_script("[excited] We did it!")
+    assert len(chunks) == 1
+    assert chunks[0].style == "excited"
+    assert chunks[0].text == "We did it!"
+
+
+def test_untagged_text_uses_default_style():
+    assert chunk_script("Plain narration.")[0].style == "neutral"
+
+
+def test_style_carries_across_paragraphs():
+    chunks = chunk_script("[serious] First para.\n\nSecond para still serious.")
+    assert [c.style for c in chunks] == ["serious", "serious"]
+
+
+def test_style_change_forces_a_chunk_boundary():
+    # Both sentences would fit in one chunk, but different styles need
+    # different reference prompts, so they must not be merged.
+    chunks = chunk_script("[calm] Short one. [excited] Short two.", max_chars=500)
+    assert len(chunks) == 2
+    assert [c.style for c in chunks] == ["calm", "excited"]
+
+
+def test_tag_text_is_never_spoken():
+    for chunk in chunk_script("[excited] We did it! [calm] Then we rested."):
+        assert "[" not in chunk.text and "]" not in chunk.text
+
+
+def test_multiword_tags_are_slugified():
+    assert chunk_script("[very excited] Yes!")[0].style == "very-excited"
+
+
+def test_tags_do_not_count_toward_duration():
+    assert estimate_duration("[excited] one two three") == estimate_duration("one two three")
+
+
+def test_styles_used_lists_every_referenced_style():
+    used = styles_used("[calm] a. [excited] b. [calm] c.")
+    assert used == ["neutral", "calm", "excited"]
+
+
+def test_bracketed_non_tags_do_not_break_text():
+    # A long bracketed aside is not a style tag; it stays in the spoken text.
+    chunks = chunk_script("He said [this is a very long parenthetical aside indeed] loudly.")
+    assert any("parenthetical" in c.text for c in chunks)
