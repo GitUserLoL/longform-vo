@@ -19,6 +19,7 @@ clone workflow that turns a described voice into a reusable one.
 
 from __future__ import annotations
 
+import gc
 import os
 import time
 from dataclasses import dataclass, field
@@ -78,6 +79,24 @@ CUSTOM_VOICE_SPEAKERS: list[dict[str, str]] = [
     {"name": "Sohee", "description": "Warm Korean female voice with rich emotion.", "language": "Korean"},
 ]
 
+#: The model's own default is 8192 codec tokens — at 12 Hz that is 11 minutes of
+#: audio for a single chunk. A chunk that never emits an end token will happily
+#: run that long, which looks exactly like a hang. Cap it from the text length
+#: instead, with generous headroom for slow delivery.
+CHARS_PER_SECOND = 15.0
+FRAMES_PER_SECOND = 12.0
+RUNAWAY_HEADROOM = 3.0
+MIN_NEW_TOKENS = 256
+MAX_NEW_TOKENS = 2048
+
+
+def token_budget(text: str) -> int:
+    """A generation ceiling proportional to how much speech `text` should be."""
+    expected_seconds = max(len(text), 1) / CHARS_PER_SECOND
+    frames = expected_seconds * FRAMES_PER_SECOND * RUNAWAY_HEADROOM
+    return int(min(max(frames, MIN_NEW_TOKENS), MAX_NEW_TOKENS))
+
+
 #: ComfyUI-style generation controls, with the ranges that behave sensibly here.
 SAMPLING_DEFAULTS: dict[str, float] = {
     "temperature": 0.9,
@@ -122,6 +141,10 @@ def resolve_device(prefer: str | None = None) -> DeviceConfig:
     return DeviceConfig("cpu", torch.float32, "sdpa")
 
 
+class GenerationCancelled(RuntimeError):
+    """Raised when a render is stopped on request rather than by failure."""
+
+
 @dataclass
 class GenerationProgress:
     index: int
@@ -143,6 +166,13 @@ class VoiceClonerEngine:
     model_name: str = DEFAULT_MODEL
     size: str = "1.7B"
     device_preference: str | None = None
+    #: How many model variants may sit in memory at once. Each 1.7B variant is
+    #: ~3.5 GB of weights plus working buffers, and unified memory is shared with
+    #: everything else on the machine — two resident at once on 24 GB is enough
+    #: to push the system into swap, at which point generation slows by orders of
+    #: magnitude rather than failing outright. The modes are used one at a time,
+    #: so evicting is nearly free: you pay a reload only when switching modes.
+    max_resident_models: int = 1
     _models: dict[str, object] = field(default_factory=dict, repr=False)
     _config: DeviceConfig | None = field(default=None, repr=False)
     _prompt_cache: dict[str, object] = field(default_factory=dict, repr=False)
@@ -177,6 +207,10 @@ class VoiceClonerEngine:
 
         from qwen_tts import Qwen3TTSModel
 
+        # Make room before allocating, not after — loading a second model and
+        # then freeing the first still peaks at both being resident.
+        self._evict_for(kind, log)
+
         config = self._config or resolve_device(self.device_preference)
         model_id = self.model_id(kind)
         log(f"Loading {model_id} on {config.label} …")
@@ -204,6 +238,17 @@ class VoiceClonerEngine:
         log(f"{kind} ready in {time.time() - started:.1f}s on {config.label}.")
         return model
 
+    def _evict_for(self, incoming: str, log: Callable[[str], None] = print) -> None:
+        """Drop resident models so that loading `incoming` stays within budget."""
+        if self.max_resident_models <= 0:
+            return
+        # Oldest first — dict preserves insertion order.
+        for kind in [k for k in self._models if k != incoming]:
+            if len(self._models) < self.max_resident_models:
+                break
+            log(f"Freeing {kind} to make room for {incoming}.")
+            self.unload(kind)
+
     def unload(self, kind: str | None = None) -> None:
         """Free one model, or all of them, and drop dependent caches."""
         if kind is None:
@@ -213,8 +258,13 @@ class VoiceClonerEngine:
             self._models.pop(kind, None)
             if kind == "base":
                 self._prompt_cache.clear()
+        # Python frees the weights, but the allocator holds the device pages
+        # until told otherwise, which defeats the point of evicting.
+        gc.collect()
         if torch.backends.mps.is_available():
             torch.mps.empty_cache()
+        elif torch.cuda.is_available():
+            torch.cuda.empty_cache()
 
     def supported_speakers(self) -> list[dict[str, str]]:
         """Preset speakers offered by the CustomVoice model.
@@ -294,6 +344,7 @@ class VoiceClonerEngine:
         prompts: dict[str, object],
         language: str = "English",
         on_progress: Callable[[GenerationProgress], None] | None = None,
+        should_cancel: Callable[[], bool] | None = None,
         **generate_kwargs,
     ) -> tuple[list[np.ndarray], int]:
         """Generate each chunk against the prompt for its style.
@@ -320,11 +371,15 @@ class VoiceClonerEngine:
             raise ValueError("No usable reference take for this voice.")
 
         for index, chunk in enumerate(chunks):
+            if should_cancel and should_cancel():
+                raise GenerationCancelled(f"Cancelled after chunk {index} of {len(chunks)}.")
+            per_chunk = dict(generate_kwargs)
+            per_chunk.setdefault("max_new_tokens", token_budget(chunk.text))
             wavs, sample_rate = model.generate_voice_clone(
                 text=chunk.text,
                 language=language,
                 voice_clone_prompt=prompts.get(chunk.style, fallback),
-                **generate_kwargs,
+                **per_chunk,
             )
             waves.append(audio_utils.to_mono(np.asarray(wavs[0], dtype=np.float32)))
             if on_progress:
@@ -350,6 +405,7 @@ class VoiceClonerEngine:
         paragraph_pause: float = 0.62,
         default_style: str = DEFAULT_STYLE,
         on_progress: Callable[[GenerationProgress], None] | None = None,
+        should_cancel: Callable[[], bool] | None = None,
         **generate_kwargs,
     ) -> tuple[np.ndarray, int, list[Chunk]]:
         """Full long-form path: chunk → generate per style → stitch."""
@@ -364,7 +420,8 @@ class VoiceClonerEngine:
             return np.zeros(0, dtype=np.float32), 24000, []
 
         waves, sample_rate = self.generate_chunks(
-            chunks, prompts, language=language, on_progress=on_progress, **generate_kwargs
+            chunks, prompts, language=language, on_progress=on_progress,
+            should_cancel=should_cancel, **generate_kwargs
         )
         take = audio_utils.stitch(waves, [c.pause_after for c in chunks], sample_rate)
         return take, sample_rate, chunks
@@ -381,6 +438,7 @@ class VoiceClonerEngine:
         sentence_pause: float = 0.28,
         paragraph_pause: float = 0.62,
         on_progress: Callable[[GenerationProgress], None] | None = None,
+        should_cancel: Callable[[], bool] | None = None,
         **generate_kwargs,
     ) -> tuple[np.ndarray, int, list[Chunk]]:
         """Long-form render with a preset speaker, styled by a text instruction.
@@ -402,17 +460,21 @@ class VoiceClonerEngine:
         started = time.time()
 
         for index, chunk in enumerate(chunks):
+            if should_cancel and should_cancel():
+                raise GenerationCancelled(f"Cancelled after chunk {index} of {len(chunks)}.")
             # A `[tag]` overrides the global instruction for that stretch.
             chunk_instruct = instruct
             if chunk.style and chunk.style != DEFAULT_STYLE:
                 chunk_instruct = f"Speak in a {chunk.style.replace('-', ' ')} tone."
 
+            per_chunk = dict(generate_kwargs)
+            per_chunk.setdefault("max_new_tokens", token_budget(chunk.text))
             wavs, sample_rate = model.generate_custom_voice(
                 text=chunk.text,
                 language=language,
                 speaker=speaker,
                 instruct=chunk_instruct or None,
-                **generate_kwargs,
+                **per_chunk,
             )
             waves.append(audio_utils.to_mono(np.asarray(wavs[0], dtype=np.float32)))
             if on_progress:
@@ -438,6 +500,7 @@ class VoiceClonerEngine:
         """
         model = self.load("voicedesign")
         generate_kwargs.setdefault("non_streaming_mode", True)
+        generate_kwargs.setdefault("max_new_tokens", token_budget(text))
         wavs, sample_rate = model.generate_voice_design(
             text=text, language=language, instruct=instruct, **generate_kwargs
         )

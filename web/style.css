@@ -319,3 +319,6 @@ blockquote {
 .slice-transcript { font-size: 13px; margin-top: 8px; max-height: 130px; overflow-y: auto; }
 .long-msg:empty { display: none; }
 .long-msg { margin: 8px 0 0; }
+
+.msg.warn { color: #fbbf24; }
+.read-covers { font-size: 11.5px; opacity: .75; margin: -6px 0 10px; }

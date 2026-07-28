@@ -10,14 +10,10 @@ const api = async (path, opts = {}) => {
 const escapeHtml = (s) =>
   String(s).replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
 
-/* Phonetically varied passages — reading one gives the cloner a reference clip
-   whose transcript we already know exactly, which is what the ICL path needs. */
-const READ_PROMPTS = [
-  "The quick brown fox jumps over the lazy dog while five wizards make toxic brew. She sells seashells by the shore, and the judge was pleased with the vivid explanation.",
-  "In nineteen eighty-four, roughly thirty thousand people gathered downtown. Six major changes were announced, though the third one surprised almost everybody there.",
-  "Honestly, I think the hardest part is just getting started. Once you're moving, the rhythm takes over, and the whole thing feels a lot less complicated than it looked.",
-  "Zebras and giraffes wandered through the churchyard at dusk. The photographer, thrilled by the unusual light, adjusted her lens and waited quietly for the shot.",
-];
+/* Reading passages come from the server (voice_cloner/passages.py) — they are
+   built to cover the vowels that differ most between accents, since the clone
+   can only reproduce what the reference actually contains. */
+let READ_PASSAGES = [];
 
 const state = {
   mode: "clone",
@@ -56,10 +52,15 @@ function createCapture(host) {
     btn: root.querySelector(".record-btn"),
   };
 
+  ui.promptIndex = 0;
   ui.pickPrompt = () => {
-    const passage = READ_PROMPTS[Math.floor(Math.random() * READ_PROMPTS.length)];
-    ui.readPrompt.textContent = passage;
-    ui.text.value = passage;
+    if (!READ_PASSAGES.length) return;
+    const passage = READ_PASSAGES[ui.promptIndex % READ_PASSAGES.length];
+    ui.promptIndex += 1;
+    ui.readPrompt.textContent = passage.text;
+    ui.text.value = passage.text;
+    const covers = root.querySelector(".read-covers");
+    if (covers) covers.textContent = `${passage.title} — covers ${passage.covers}`;
   };
 
   ui.payload = () => {
@@ -235,6 +236,11 @@ async function refreshStatus() {
       $("render-language").value = "English";
     }
 
+    if (s.passages && !READ_PASSAGES.length) {
+      READ_PASSAGES = s.passages;
+      if (voiceCapture) voiceCapture.pickPrompt();
+    }
+
     if (!state.suggestedStyles.length) {
       state.suggestedStyles = s.suggested_styles;
       $("style-suggestions").innerHTML = s.suggested_styles
@@ -298,7 +304,7 @@ async function refreshVoices() {
             (t) => `<div class="take">
               <span class="take-style">${escapeHtml(t.style)}</span>
               <audio src="${t.audio_url}" preload="none" controls></audio>
-              <span class="take-dur">${t.duration_seconds}s</span>
+              <span class="take-dur" title="${escapeHtml(t.pace_note || "")}">${t.duration_seconds}s · ${t.wpm} wpm${t.pace_note ? " ⚠" : ""}</span>
               <button class="icon-btn del-take" data-style="${escapeHtml(t.style)}" title="Delete take">✕</button>
             </div>`
           )
@@ -378,7 +384,10 @@ async function saveVoice() {
   $("save-voice").disabled = true;
   try {
     const created = await api("/api/voices", { method: "POST", body: form });
-    setMsg("voice-msg", `Saved "${created.name}".`, "ok");
+    setMsg("voice-msg", created.pace_note
+      ? `Saved "${created.name}" — ${created.pace_note}`
+      : `Saved "${created.name}" at ${created.wpm} wpm.`,
+      created.pace_note ? "warn" : "ok");
     state.activeVoiceId = created.id;
     $("voice-name").value = "";
     voiceCapture.reset();
@@ -408,8 +417,11 @@ async function saveTake() {
   setMsg("take-msg", "Saving…");
   $("save-take").disabled = true;
   try {
-    await api(`/api/voices/${voice.id}/takes`, { method: "POST", body: form });
-    setMsg("take-msg", `Saved "${style}".`, "ok");
+    const saved = await api(`/api/voices/${voice.id}/takes`, { method: "POST", body: form });
+    setMsg("take-msg", saved.pace_note
+      ? `Saved "${style}" — ${saved.pace_note}`
+      : `Saved "${style}" at ${saved.wpm} wpm.`,
+      saved.pace_note ? "warn" : "ok");
     $("new-take").classList.add("collapsed");
     state.expandedVoiceId = voice.id;
     await refreshVoices();

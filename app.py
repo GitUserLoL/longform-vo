@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import argparse
 import io
+import re
 import threading
 import time
 import uuid
@@ -26,9 +27,11 @@ from pydantic import BaseModel
 from voice_cloner import audio as audio_utils
 from voice_cloner import profiles as profile_store
 from voice_cloner.chunker import DEFAULT_STYLE, chunk_script, estimate_duration, styles_used
+from voice_cloner.passages import PASSAGES, rate_note, speaking_rate
 from voice_cloner.reference import IDEAL_SECONDS, ReferenceRecording
 from voice_cloner.engine import (
     DEFAULT_MODEL,
+    GenerationCancelled,
     INSTRUCT_PRESETS,
     SAMPLING_DEFAULTS,
     SUPPORTED_LANGUAGES,
@@ -81,6 +84,7 @@ class Job:
     chunks: list[dict] = field(default_factory=list)
     duration_seconds: float = 0.0
     warnings: list[str] = field(default_factory=list)
+    cancel_requested: bool = False
 
     def as_dict(self) -> dict:
         elapsed = (self.finished_at or time.time()) - self.started_at
@@ -96,6 +100,7 @@ class Job:
             "chunks": self.chunks,
             "warnings": self.warnings,
             "duration_seconds": round(self.duration_seconds, 2),
+            "cancel_requested": self.cancel_requested,
             "audio_url": f"/api/jobs/{self.id}/audio" if self.audio_path else None,
         }
 
@@ -114,6 +119,9 @@ def _run_job(job: Job, fn) -> None:
             fn(job)
         job.status = "done"
         job.message = "Complete"
+    except GenerationCancelled as exc:
+        job.status = "cancelled"
+        job.message = str(exc)
     except Exception as exc:  # noqa: BLE001 - report failures to the browser
         job.status = "error"
         job.error = f"{type(exc).__name__}: {exc}"
@@ -187,6 +195,8 @@ def _profile_dict(p) -> dict:
                 "style": t.style,
                 "ref_text": t.ref_text,
                 "duration_seconds": round(t.duration_seconds, 1),
+                "wpm": round(speaking_rate(len(t.ref_text.split()), t.duration_seconds)),
+                "pace_note": rate_note(len(t.ref_text.split()), t.duration_seconds),
                 "audio_url": f"/api/voices/{p.id}/takes/{t.style}/audio",
                 "missing": not t.exists(),
             }
@@ -196,6 +206,25 @@ def _profile_dict(p) -> dict:
 
 
 # ------------------------------------------------------------------- endpoints
+
+
+def _memory_snapshot() -> dict:
+    """Free RAM and swap use, so runaway memory is visible before it bites."""
+    try:
+        import shutil  # noqa: F401  (kept local; this is best-effort only)
+        import subprocess
+
+        swap = subprocess.run(
+            ["sysctl", "-n", "vm.swapusage"], capture_output=True, text=True, timeout=2
+        ).stdout
+        used = re.search(r"used\s*=\s*([\d.]+)M", swap)
+        total = re.search(r"total\s*=\s*([\d.]+)M", swap)
+        return {
+            "swap_used_mb": round(float(used.group(1))) if used else None,
+            "swap_total_mb": round(float(total.group(1))) if total else None,
+        }
+    except Exception:  # noqa: BLE001 - diagnostics must never break the request
+        return {}
 
 
 @app.get("/", response_class=HTMLResponse)
@@ -213,8 +242,11 @@ def status() -> dict:
         "languages": SUPPORTED_LANGUAGES,
         "suggested_styles": [{"name": n, "hint": h} for n, h in profile_store.SUGGESTED_STYLES],
         "instruct_presets": [{"name": n, "text": t} for n, t in INSTRUCT_PRESETS],
+        "passages": [{"title": t, "text": x, "covers": c} for t, x, c in PASSAGES],
         "sampling_defaults": SAMPLING_DEFAULTS,
         "voice_count": len(profile_store.list_profiles()),
+        "max_resident_models": engine.max_resident_models,
+        "memory": _memory_snapshot(),
     }
 
 
@@ -257,7 +289,11 @@ async def create_voice(
         style=profile_store.normalize_style(style),
         duration_seconds=duration,
     )
-    return _profile_dict(profile)
+    words = len(ref_text.split())
+    return _profile_dict(profile) | {
+        "wpm": round(speaking_rate(words, duration)),
+        "pace_note": rate_note(words, duration),
+    }
 
 
 @app.post("/api/voices/{voice_id}/takes")
@@ -281,7 +317,11 @@ async def add_take(
     if not profile:
         raise HTTPException(404, "Voice not found.")
     engine.invalidate_voice(voice_id)
-    return _profile_dict(profile)
+    words = len(ref_text.split())
+    return _profile_dict(profile) | {
+        "wpm": round(speaking_rate(words, duration)),
+        "pace_note": rate_note(words, duration),
+    }
 
 
 @app.get("/api/voices/{voice_id}/takes/{style}/audio")
@@ -527,6 +567,7 @@ def render(body: RenderRequest) -> dict:
             paragraph_pause=body.paragraph_pause,
             default_style=body.default_style,
             on_progress=_progress_reporter(job),
+            should_cancel=lambda: job.cancel_requested,
             **sampling,
         )
         _save_take(job, take, sample_rate, chunks, body.filename or profile.id)
@@ -571,6 +612,7 @@ def render_custom_voice(body: CustomVoiceRequest) -> dict:
             sentence_pause=body.sentence_pause,
             paragraph_pause=body.paragraph_pause,
             on_progress=_progress_reporter(job),
+            should_cancel=lambda: job.cancel_requested,
             **sampling,
         )
         _save_take(job, take, sample_rate, chunks, body.filename or f"custom-{body.speaker}")
@@ -637,6 +679,18 @@ def design_voice(body: DesignRequest) -> dict:
 # ----------------------------------------------------------------- jobs/output
 
 
+@app.post("/api/jobs/{job_id}/cancel")
+def cancel_job(job_id: str) -> dict:
+    """Ask a running render to stop at the next chunk boundary."""
+    job = JOBS.get(job_id)
+    if not job:
+        raise HTTPException(404, "Job not found.")
+    job.cancel_requested = True
+    if job.status in {"queued", "loading", "running"}:
+        job.message = "Stopping after this chunk …"
+    return job.as_dict()
+
+
 @app.get("/api/jobs/{job_id}")
 def job_status(job_id: str) -> JSONResponse:
     job = JOBS.get(job_id)
@@ -694,11 +748,14 @@ def main() -> None:
     parser.add_argument("--size", default="1.7B", choices=["1.7B", "0.6B"])
     parser.add_argument("--device", default=None, help="auto | mps | cpu | cuda:0")
     parser.add_argument("--preload", action="store_true", help="Load weights at startup")
+    parser.add_argument("--max-resident-models", type=int, default=1,
+                        help="Model variants kept in memory at once. Raise only with RAM to spare.")
     args = parser.parse_args()
 
     engine.model_name = args.model
     engine.size = args.size
     engine.device_preference = args.device
+    engine.max_resident_models = args.max_resident_models
     if args.preload:
         engine.load("base")
 
