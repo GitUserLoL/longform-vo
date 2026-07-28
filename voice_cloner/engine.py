@@ -64,6 +64,20 @@ INSTRUCT_PRESETS: list[tuple[str, str]] = [
     ("Whisper", "Speak in a soft, breathy near-whisper."),
 ]
 
+#: The nine preset speakers the CustomVoice model ships with. Each can speak any
+#: supported language, but sounds best in its native one.
+CUSTOM_VOICE_SPEAKERS: list[dict[str, str]] = [
+    {"name": "Ryan", "description": "Dynamic male voice with strong rhythmic drive.", "language": "English"},
+    {"name": "Aiden", "description": "Sunny American male voice with a clear midrange.", "language": "English"},
+    {"name": "Vivian", "description": "Bright, slightly edgy young female voice.", "language": "Chinese"},
+    {"name": "Serena", "description": "Warm, gentle young female voice.", "language": "Chinese"},
+    {"name": "Uncle_Fu", "description": "Seasoned male voice with a low, mellow timbre.", "language": "Chinese"},
+    {"name": "Dylan", "description": "Youthful Beijing male voice, clear and natural.", "language": "Chinese (Beijing)"},
+    {"name": "Eric", "description": "Lively Chengdu male voice, slightly husky.", "language": "Chinese (Sichuan)"},
+    {"name": "Ono_Anna", "description": "Playful Japanese female voice, light and nimble.", "language": "Japanese"},
+    {"name": "Sohee", "description": "Warm Korean female voice with rich emotion.", "language": "Korean"},
+]
+
 #: ComfyUI-style generation controls, with the ranges that behave sensibly here.
 SAMPLING_DEFAULTS: dict[str, float] = {
     "temperature": 0.9,
@@ -202,13 +216,22 @@ class VoiceClonerEngine:
         if torch.backends.mps.is_available():
             torch.mps.empty_cache()
 
-    def supported_speakers(self) -> list[str]:
-        """Preset speaker names offered by the CustomVoice model."""
-        model = self.load("customvoice")
-        try:
-            return list(model.get_supported_speakers())
-        except Exception:  # noqa: BLE001 - never let a UI lookup break the request
-            return []
+    def supported_speakers(self) -> list[dict[str, str]]:
+        """Preset speakers offered by the CustomVoice model.
+
+        Answered from the published roster unless that model is already
+        resident — populating a dropdown is not worth triggering a 3.5 GB
+        download and a cold load.
+        """
+        model = self._models.get("customvoice")
+        if model is not None:
+            try:
+                names = list(model.get_supported_speakers())
+                known = {s["name"]: s for s in CUSTOM_VOICE_SPEAKERS}
+                return [known.get(n, {"name": n, "description": "", "language": ""}) for n in names]
+            except Exception:  # noqa: BLE001 - never let a UI lookup break the request
+                pass
+        return CUSTOM_VOICE_SPEAKERS
 
     # ----------------------------------------------------------------- prompts
 

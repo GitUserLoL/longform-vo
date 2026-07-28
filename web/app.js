@@ -26,6 +26,7 @@ const state = {
   expandedVoiceId: null,
   suggestedStyles: [],
   pollHandle: null,
+  speakers: [],
 };
 
 /* =======================================================================
@@ -580,13 +581,20 @@ async function loadSpeakers() {
   select.innerHTML = `<option>loading…</option>`;
   try {
     const { speakers } = await api("/api/speakers");
+    state.speakers = speakers;
     select.innerHTML = "";
-    for (const name of speakers.length ? speakers : ["Ryan", "Aiden", "Vivian", "Serena"]) {
-      select.add(new Option(name, name));
+    for (const s of speakers) {
+      select.add(new Option(`${s.name} — ${s.language}`, s.name));
     }
+    showSpeakerHint();
   } catch {
     select.innerHTML = `<option value="Ryan">Ryan</option>`;
   }
+}
+
+function showSpeakerHint() {
+  const chosen = state.speakers.find((s) => s.name === $("preset-speaker").value);
+  $("speaker-hint").textContent = chosen ? chosen.description : "";
 }
 
 /* =======================================================================
@@ -618,6 +626,7 @@ $("save-voice").addEventListener("click", saveVoice);
 $("save-take").addEventListener("click", saveTake);
 $("cancel-take").addEventListener("click", () => $("new-take").classList.add("collapsed"));
 $("design-btn").addEventListener("click", designVoice);
+$("preset-speaker").addEventListener("change", showSpeakerHint);
 
 $("script").addEventListener("input", updateCounter);
 $("plan-btn").addEventListener("click", () => showPlan().catch((e) => alert(e.message)));
