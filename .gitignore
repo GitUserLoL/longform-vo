@@ -66,5 +66,11 @@ build/
 # OS / editor
 .DS_Store
 .idea/
-.vscode/
 *.swp
+
+# Share the workspace config, keep personal VS Code state out.
+.vscode/*
+!.vscode/launch.json
+!.vscode/tasks.json
+!.vscode/settings.json
+!.vscode/extensions.json

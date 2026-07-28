@@ -139,6 +139,8 @@ automatically the first time you render.
 
 Open **http://127.0.0.1:8765**.
 
+Prefer an editor? The repo ships VS Code config — see [Running from VS Code](#running-from-vs-code).
+
 1. **Create a voice.** Click *+ New voice*. The app shows you a passage to read
    aloud and pre-fills the transcript to match — this matters, because cloning
    quality depends on the transcript matching the recording word for word. Or
@@ -205,6 +207,45 @@ The reference clip is the single biggest lever on output quality.
 - **Transcribe it exactly** — every word, including stumbles if you kept them.
 - **Keep the mic, room, and distance identical across takes.** Otherwise your
   "excited" take also sounds like a different room, and the switch is audible.
+
+## Running from VS Code
+
+Open the folder in VS Code (**File → Open Folder**), accept the recommended
+extensions prompt, and press **F5**. The *Web UI* configuration starts the
+server and opens your browser once it's actually accepting connections.
+
+Everything else is in the Command Palette under **Tasks: Run Task**:
+
+| Task | Does |
+|---|---|
+| Setup (create .venv, install deps) | First-time install |
+| Start web UI | Runs it without the debugger — faster |
+| Run tests | The pytest suite |
+| List saved voices | Voice ids for the CLI |
+| Download all model weights | Resumable; safe to re-run |
+
+Run/Debug configurations (**F5**, or the Run and Debug sidebar):
+
+- **Web UI** / **Web UI (preload model)** — the app, with breakpoints
+- **CLI: render from a saved voice** — prompts for voice id, script, output
+- **CLI: cut a reference from a long recording** — prompts for audio + transcript
+- **Tests: all** / **Tests: current file**
+
+Notes:
+
+- Use **Run Without Debugging** (`⌃F5`) for normal use. Under the debugger,
+  stepping through PyTorch is slow — `justMyCode` is on to keep it out of torch
+  internals, but plain running is still quicker.
+- To view the app inside the editor instead of a browser window, Command
+  Palette → **Simple Browser: Show** → `http://127.0.0.1:8765`. Microphone
+  recording will not work there — browsers only grant mic access to a real
+  browsing context, so record in Chrome/Safari (or use the *Upload* / *Long
+  recording* tabs, which need no mic).
+- `settings.json` points the interpreter at `.venv`. If imports show as
+  unresolved, run *Setup* first, then Command Palette → **Python: Select
+  Interpreter** → `./.venv/bin/python`.
+- If `code .` doesn't work in your terminal, that CLI isn't installed: Command
+  Palette → **Shell Command: Install 'code' command in PATH**.
 
 ## Use the CLI
 

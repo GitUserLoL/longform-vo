@@ -1,0 +1,112 @@
+{
+  "version": "0.2.0",
+  "inputs": [
+    {
+      "id": "voiceId",
+      "type": "promptString",
+      "description": "Saved voice id (run the 'List saved voices' task to see them)"
+    },
+    {
+      "id": "scriptPath",
+      "type": "promptString",
+      "description": "Path to the VO script",
+      "default": "script.txt"
+    },
+    {
+      "id": "outPath",
+      "type": "promptString",
+      "description": "Output WAV path",
+      "default": "outputs/narration.wav"
+    },
+    {
+      "id": "longAudio",
+      "type": "promptString",
+      "description": "Your long recording (wav/mp3/m4a/flac)"
+    },
+    {
+      "id": "longTranscript",
+      "type": "promptString",
+      "description": "Plain transcript file for that recording"
+    }
+  ],
+  "configurations": [
+    {
+      "name": "Web UI",
+      "type": "debugpy",
+      "request": "launch",
+      "program": "${workspaceFolder}/app.py",
+      "console": "integratedTerminal",
+      "cwd": "${workspaceFolder}",
+      // Opens your browser as soon as uvicorn reports the port is up.
+      "serverReadyAction": {
+        "pattern": "Voice Cloner ready on (https?://\\S+)",
+        "uriFormat": "%s",
+        "action": "openExternally"
+      },
+      // Stepping into torch internals is never what you want here.
+      "justMyCode": true
+    },
+    {
+      "name": "Web UI (preload model)",
+      "type": "debugpy",
+      "request": "launch",
+      "program": "${workspaceFolder}/app.py",
+      "args": ["--preload"],
+      "console": "integratedTerminal",
+      "cwd": "${workspaceFolder}",
+      "serverReadyAction": {
+        "pattern": "Voice Cloner ready on (https?://\\S+)",
+        "uriFormat": "%s",
+        "action": "openExternally"
+      },
+      "justMyCode": true
+    },
+    {
+      "name": "CLI: render from a saved voice",
+      "type": "debugpy",
+      "request": "launch",
+      "program": "${workspaceFolder}/clone.py",
+      "args": [
+        "--voice", "${input:voiceId}",
+        "--script", "${input:scriptPath}",
+        "--out", "${input:outPath}"
+      ],
+      "console": "integratedTerminal",
+      "cwd": "${workspaceFolder}",
+      "justMyCode": true
+    },
+    {
+      "name": "CLI: cut a reference from a long recording",
+      "type": "debugpy",
+      "request": "launch",
+      "program": "${workspaceFolder}/prepare_reference.py",
+      "args": [
+        "--audio", "${input:longAudio}",
+        "--transcript", "${input:longTranscript}"
+      ],
+      "console": "integratedTerminal",
+      "cwd": "${workspaceFolder}",
+      "justMyCode": true
+    },
+    {
+      "name": "Tests: all",
+      "type": "debugpy",
+      "request": "launch",
+      "module": "pytest",
+      "args": ["tests/", "-v"],
+      "console": "integratedTerminal",
+      "cwd": "${workspaceFolder}",
+      "justMyCode": true
+    },
+    {
+      "name": "Tests: current file",
+      "type": "debugpy",
+      "request": "launch",
+      "module": "pytest",
+      "args": ["${file}", "-v"],
+      "console": "integratedTerminal",
+      "cwd": "${workspaceFolder}",
+      "justMyCode": true
+    }
+  ]
+}

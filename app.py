@@ -11,6 +11,7 @@ import io
 import threading
 import time
 import uuid
+from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
@@ -40,7 +41,21 @@ ROOT = Path(__file__).resolve().parent
 WEB_DIR = ROOT / "web"
 OUTPUT_DIR = ROOT / "outputs"
 
-app = FastAPI(title="Voice Cloner", docs_url="/api/docs")
+# Set by main() so the startup hook can announce the real address.
+SERVER_URL = ""
+
+
+@asynccontextmanager
+async def lifespan(_app: FastAPI):
+    # Printed once the server is genuinely accepting connections, on stdout, so
+    # editors watching for a ready-signal (VS Code's serverReadyAction) can
+    # reliably open a browser at the right moment.
+    if SERVER_URL:
+        print(f"Voice Cloner ready on {SERVER_URL}", flush=True)
+    yield
+
+
+app = FastAPI(title="Voice Cloner", docs_url="/api/docs", lifespan=lifespan)
 engine = VoiceClonerEngine(model_name=DEFAULT_MODEL)
 
 # One generation at a time — a single model instance on one accelerator.
@@ -689,7 +704,9 @@ def main() -> None:
 
     import uvicorn
 
-    print(f"\n  Voice Cloner → http://{args.host}:{args.port}\n")
+    global SERVER_URL
+    SERVER_URL = f"http://{args.host}:{args.port}"
+    print(f"\n  Voice Cloner → {SERVER_URL}\n")
     uvicorn.run(app, host=args.host, port=args.port, log_level="info")
 
 
